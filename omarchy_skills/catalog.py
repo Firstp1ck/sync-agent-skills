@@ -13,7 +13,7 @@ from . import environments as envs, manager
 from .common import Context, SkillError, digest, json_node, node_bytes, snapshot, symlink_node
 from .paths import SkillRoot, resolve_skill_root
 from .skills import check_existing_name, discover, inspect_source
-from .storage import Plan, _pending, entry_identity
+from .storage import Plan, entry_identity
 
 HASH = re.compile(r"[0-9a-f]{64}")
 IDS = {"source": re.compile(r"src_[0-9a-f]{32}"), "deployment": re.compile(r"dep_[0-9a-f]{32}"),
@@ -25,13 +25,7 @@ LINK_CLIENTS = {envs.Client.PI, envs.Client.OMP, envs.Client.CODEX, envs.Client.
 
 def _writes_blocked(ctx):
     from . import storage
-    inspector = getattr(storage, "recovery_status", None)
-    if inspector is not None:
-        return inspector(ctx)["writes_blocked"]
-    try:
-        return _pending(ctx) is not None
-    except (SkillError, OSError, ValueError, TypeError, AttributeError):
-        return True
+    return storage.recovery_status(ctx)["writes_blocked"]
 
 
 def _path(value):
