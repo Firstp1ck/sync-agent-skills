@@ -411,17 +411,6 @@ def _legacy_inventory(ctx: Context, sources: list[Path] | None = None) -> dict:
 def inventory(ctx: Context, sources: list[Path] | None = None, *, instances=(), environ=None) -> dict:
     from . import catalog, storage
     result = catalog.inventory(ctx, sources, instances=instances, environ=environ)
-    status = getattr(storage, "recovery_status", None)
-    if status is not None:
-        result["recovery"] = status(ctx)
-    else:
-        try:
-            pending = storage._pending(ctx)
-        except (SkillError, OSError, ValueError, TypeError, AttributeError):
-            result["recovery"] = {"status": "unreadable", "pending": None, "writes_blocked": True}
-            result["readOnly"] = True
-            return result
-        result["recovery"] = {"pending": pending is not None, "writes_blocked": pending is not None,
-                              "status": pending["status"] if pending else "clear"}
+    result["recovery"] = storage.recovery_status(ctx)
     result["readOnly"] = result["readOnly"] or result["recovery"]["writes_blocked"]
     return result
