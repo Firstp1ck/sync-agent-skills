@@ -112,6 +112,8 @@ Safe imported names with capitals, spaces, underscores or other supported filena
 
 User-wide scope is the default. In **Scope & sources**, choose a project directory and **Use scope and scan** for project scope. It commits only after a successful inventory response. Project trust is never changed.
 
+**All skills** skips trash, staging and recovery copies during a scan. It also skips nested folders such as `.git`, `.cache`, `.venv` and `node_modules`. You can select a folder inside one of them directly in **Scope & sources**. The scan still includes Codex’s `.system` skills, installed Pi packages and distinct sources with the same skill name. Rescanning leaves files and existing **Library** entries in place.
+
 | Tool | User-wide native root | Project native root |
 | --- | --- | --- |
 | Pi | `~/.pi/agent/skills/` | `.pi/skills/` |

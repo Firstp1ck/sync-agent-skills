@@ -15,6 +15,21 @@ from .common import Context, MAX_BYTES, MAX_DEPTH, MAX_FILES, SkillError, digest
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 COMPATIBILITY_NOTICE = "Compatibility is unverified. You may need to set up tools, runtimes or permissions separately."
 
+# Prune incidental subtrees only. Configured roots and linked packages may
+# themselves live under a cache or node_modules, and Codex uses .system.
+_SKIP_SUBTREES = {".git", ".hg", ".svn", ".cache", ".venv", "__pycache__", "__MACOSX", "node_modules"}
+_DISCARDED = re.compile(
+    r"\.(?:trash(?:es|-[0-9]+)?|staging|replaced-[0-9]+-.+|omarchy-skills-(?:recovery-)?[0-9a-f]{32})",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _discarded_target(target: Path, root: Path) -> bool:
+    # A visible symlink can lead straight back into a discarded subtree.
+    base = root.resolve(strict=True)
+    parts = target.relative_to(base).parts if target.is_relative_to(base) else target.parts
+    return any(_DISCARDED.fullmatch(part) for part in parts)
+
 
 class FrontmatterLoader(yaml.BaseLoader):
     def construct_mapping(self, node, deep=False):
@@ -197,9 +212,11 @@ def _package_roots(base: Path, scope: str, warnings: list[str]) -> list[Root]:
         for child in sorted(modules.iterdir()):
             if child.name.startswith("@") and child.is_dir():
                 packages.extend(sorted(child.iterdir()))
-            elif not child.name.startswith("."):
+            else:
                 packages.append(child)
         for package in packages:
+            if package.name.startswith("."):
+                continue
             manifest = package / "package.json"
             if not manifest.is_file():
                 continue
@@ -312,6 +329,8 @@ def discover(ctx: Context, extra: list[Path] | None = None, *, registry=None) ->
                 if path.is_symlink():
                     result.warnings.append(f"Broken skill symlink: {path}")
                 return
+            if depth and path.is_symlink() and _discarded_target(real, root.path):
+                return
             if real in seen:
                 return
             seen.add(real)
@@ -320,7 +339,7 @@ def discover(ctx: Context, extra: list[Path] | None = None, *, registry=None) ->
                     add(path / "SKILL.md")
                     return
                 for child in sorted(path.iterdir()):
-                    if child.name in (".git", "__pycache__"):
+                    if child.name in _SKIP_SUBTREES or _DISCARDED.fullmatch(child.name):
                         continue
                     if child.is_dir() or child.is_symlink():
                         visit(child, depth + 1)
@@ -331,6 +350,8 @@ def discover(ctx: Context, extra: list[Path] | None = None, *, registry=None) ->
 
         def add(path: Path, *, valid_only=False):
             nonlocal aggregate_bytes
+            if path.name == "SKILL.md" and path.is_symlink() and _discarded_target(path.resolve(), root.path):
+                return
             real = str(path.parent.resolve() / path.name) if path.name == "SKILL.md" else str(path.resolve())
             if real not in found:
                 aggregate_bytes += path.stat().st_size

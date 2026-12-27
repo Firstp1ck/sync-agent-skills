@@ -23,9 +23,11 @@ class CodexPluginTests(Sandbox):
         return market, plugin, skill
 
     def test_enabled_local_plugin_found_with_original_case_and_no_writes(self):
-        _, _, skill = self.configure()
+        _, plugin, skill = self.configure()
+        self.skill(plugin / "skills/.trash/old")
         before = snapshot(self.home)
         result = discover(self.ctx)
+        self.assertEqual([entry["path"] for entry in result.skills], [str(skill / "SKILL.md")])
         item = next(s for s in result.skills if s["name"] == "Spreadsheets")
         self.assertEqual(item["tools"], ["codex"])
         self.assertFalse(item["errors"])

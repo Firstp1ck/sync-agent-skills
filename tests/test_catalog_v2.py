@@ -268,10 +268,21 @@ class CatalogTests(CatalogSandbox):
             with self.subTest(field=field), self.assertRaises(SkillError): catalog.load(self.ctx)
         storage.replace(self.ctx.state / "state.json", json_node(valid))
 
+    def test_rescan_keeps_previously_registered_trash_copy_in_library(self):
+        old = self.skill(self.home / ".claude/skills/.trash/old/demo")
+        registered = self.register([old])
+        before = snapshot(self.home)
+        inventory = manager.inventory(self.ctx)
+        self.assertEqual(inventory["skills"], [])
+        self.assertEqual([item["source_id"] for item in inventory["library"]], registered)
+        self.assertEqual(snapshot(self.home), before)
+
     def test_registry_discovery_provenance_and_aggregate_bounds(self):
         original = self.skill(self.home / ".omp/agent/skills/demo")
+        self.skill(self.home / ".omp/agent/skills/.staging/old/demo")
         registry = catalog.envs.detect(self.ctx)
         inventory = discover(self.ctx, registry=registry)
+        self.assertEqual([item["path"] for item in inventory.skills], [str(original / "SKILL.md")])
         row = next(item for item in inventory.skills if item["path"] == str(original / "SKILL.md"))
         self.assertIn("omp", row["tools"])
         self.assertTrue(any("environment registry" in item["source"] for item in row["locations"]))
