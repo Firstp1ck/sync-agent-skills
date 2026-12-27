@@ -86,7 +86,7 @@ ColumnLayout {
             host.message = empty ? "Select a skill, then add it to the catalog or link it." : "Select a skill, then choose Link to environments."
         } else if (action === "repair") {
             host.visit(1)
-            host.message = "Select a marked skill. Recheck links restores a missing link; Details shows other problems."
+            host.message = "Select the affected skill. For links, use Recheck links. For legacy copies, open Details."
         } else if (action === "native") {
             let empty = (host.inventoryData.library || []).length === 0
             host.visit(empty ? 0 : 1)

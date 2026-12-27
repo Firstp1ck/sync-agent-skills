@@ -81,10 +81,10 @@ def _links(item, assignments, scope):
     if item["availability"] != "local":
         return _feature("Links", "missing", "The client was not found. Install it before you link skills to it.")
     if broken:
-        detail = f"{broken} of {usable + broken} assigned skills cannot be used here. Select each marked skill in Library. Recheck links restores a missing link; Details shows other problems."
+        detail = f"{broken} of {usable + broken} assigned skills cannot be used here. Select each affected skill in Library. For links, use Recheck links to restore a missing link or see why it is refused. For legacy copies, open Details."
         if unmarked:
             names = ", ".join(unmarked[:3]) + (f" and {len(unmarked) - 3} more" if len(unmarked) > 3 else "")
-            detail += f" Library does not mark these for this client: {names}. Select each one and use Recheck links to repair it or see why it is refused."
+            detail += f" Library does not mark these for this client: {names}."
         return _feature("Links", "attention", detail, "repair")
     if usable:
         detail = f"{usable} catalog {'skill is' if usable == 1 else 'skills are'} assigned to this client."
