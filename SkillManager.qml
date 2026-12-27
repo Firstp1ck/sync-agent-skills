@@ -36,6 +36,7 @@ Item {
         warning: Commons.Color.urgent
         hover: Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
         button: Style.font.body
+        heading: Style.space(17)
         font: Style.font
         function space(value) { return Style.space(value) }
         function normalFillFor(foreground, accent) { return Style.normalFillFor(foreground, accent) }
