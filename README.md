@@ -61,6 +61,8 @@ For the ordinary Arch desktop app, build the local [Arch package](packaging/arch
 
 From a checkout with the dependencies available, `python3 bin/sync-agent-skills` opens the same window. A Python environment can install the optional GUI extra with `python3 -m pip install '.[gui]'`; use a virtual environment, not the system Python environment.
 
+On its first successful start, the desktop app adds itself to your application menu if no SyncAgentSkills entry exists. It never changes an existing entry. If you delete the entry, it stays deleted; you can add it again from **Setup**. Sample mode and the Omarchy panel add nothing. See [application menu entry](TECHNICAL.md#application-menu-entry).
+
 For the Omarchy panel, install from the public source repository. The existing
 marketplace listing is being prepared for the repository rename and a new
 exact-commit review; its older snapshot does not verify this candidate:
@@ -75,18 +77,32 @@ Open the GUI through Omarchy's plugin host:
 omarchy-shell shell summon firstpick.skill-manager '{}'
 ```
 
-No Setup menu entry is needed. The app uses standard harness paths and does not assume that a `.dotfiles` directory exists.
+The Omarchy panel needs no menu entry. The app uses standard harness paths and does not assume that a `.dotfiles` directory exists.
+
+## First run
+
+A new user starts in **Setup**. It shows five steps, what is already done, and the next action:
+
+1. Check the scope and the folders to scan.
+2. Preview and approve the skill catalog. Nothing is created before you approve it.
+3. Check which coding clients were found. For a missing client, Setup names the command and package. Install it yourself, then choose **Recheck**.
+4. Add your first skill to the catalog.
+5. Link it to a client.
+
+Select a client to see what is linked, what needs an inspection first, and what the app does not support for it. The buttons open the same reviews as the rest of the app. Setup cannot see what a running session loaded, so start a new session and check its skill list.
+
+Choose **Continue later** to leave at any time. Setup stays in the sidebar. Clear **Open Setup on start** if it should not open by itself while you have no catalog. An interrupted operation or a catalog migration comes first; in those cases Setup does not open by itself.
 
 ## Link your first skill
 
-1. Review **Preview initialization…** for a new catalog, or **Preview migration…** for existing v1 state. Scanning works before either approval and changes nothing.
+1. Open **Setup** and choose **Preview catalog…** for a new catalog, or **Preview migration…** for existing v1 state. Scanning works before either approval and changes no skills, links or settings.
 2. Browse **All skills**. Search accepts skill names, descriptions, tool labels such as `codex`, and source paths. Use **Scope & sources** to select a project or scan a collection folder.
 3. Select skill rows and choose **Link selected…**, or use **Add to catalog…** to retain sources without deploying them.
 4. Choose the local environments, then **Review changes**.
 5. Check each link's destination, original target and compatibility warnings. Choose **Apply changes** or **Cancel**.
 6. Start fresh coding-tool sessions and verify their skill lists.
 
-Use **Link from path…** for one original skill folder or Markdown file. To browse a collection, enter its folder in **Scope & sources** and choose **Use scope and scan**; scanning does not create links. Use **+ New skill** to create a new original template. **Details…**, or Enter on a focused row, shows full descriptions and warnings.
+Use **Link from path…** for one original skill folder or Markdown file. To browse a collection, enter its folder in **Scope & sources** and choose **Use scope and scan**; scanning does not create links. Use **New skill** to create a new original template. **Details…**, or Enter on a focused row, shows full descriptions and warnings.
 
 **Select results** selects valid search results only. Changing the search clears selection. **Found for** labels identify discovery locations, not verified loading in those tools.
 
@@ -143,7 +159,7 @@ omarchy plugin remove firstpick.skill-manager
 
 Review upstream changes before updating. Omarchy follows upstream HEAD, not an immutable marketplace-reviewed commit. If old QML components persist after an update, save your work and restart the shell or session.
 
-Removing the app leaves originals, managed links, catalog/recovery data, and manually added menu entries. If you want to remove links, use **Library > Unlink…** before uninstalling. Do not delete catalog storage while standalone adapters or restore operations still depend on it. See [retained data and recovery](TECHNICAL.md#removal-and-retained-data).
+Removing the app leaves originals, managed links, catalog/recovery data, and manually added menu entries. The menu entry that the desktop app added also stays; [delete it](TECHNICAL.md#application-menu-entry) if you no longer need it. If you want to remove links, use **Library > Unlink…** before uninstalling. Do not delete catalog storage while standalone adapters or restore operations still depend on it. See [retained data and recovery](TECHNICAL.md#removal-and-retained-data).
 
 ## More information
 

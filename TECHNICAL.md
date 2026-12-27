@@ -18,11 +18,52 @@ Open the enabled Omarchy panel through its host command:
 omarchy-shell shell summon firstpick.skill-manager '{}'
 ```
 
-No Setup menu entry is needed. A desktop entry can use the same host action with `Terminal=false`.
+The Omarchy panel needs no menu entry. A desktop entry can use the same host action with `Terminal=false`.
+
+If PyYAML is missing, the window still opens. It names the Python interpreter that needs the package and how to install it. Install it yourself, then choose **Recheck**.
+
+## Application menu entry
+
+The Arch package installs its own menu entry. For a checkout, a virtual environment or another installation without one, the desktop app adds `sync-agent-skills.desktop` after its first successful scan.
+
+| Item | Location |
+| --- | --- |
+| Menu entry | `$XDG_DATA_HOME/applications/sync-agent-skills.desktop`, by default under `~/.local/share` |
+| Record that it was added | `$XDG_CONFIG_HOME/sync-agent-skills/menu-entry`, by default under `~/.config` |
+
+- An entry with this name in your data directory or in `XDG_DATA_DIRS` is left unchanged. This includes an edited file and a symlink, even a broken one.
+- The entry starts the same Python interpreter and checkout, or the installed `sync-agent-skills` launcher, by absolute path. If the launcher is moved or deleted, the menu hides the entry. Delete the entry and choose **Setup > Add entry** to create a new one.
+- If you delete the entry, the record keeps it from coming back. **Setup > Add entry** adds it again.
+- If the entry cannot be written, the app shows the cause and still works. A path that a menu entry cannot express, such as a Python path with `=` or `%`, is reported in the same way.
+- `--demo` and the Omarchy panel never add an entry.
+
+To remove it for good, delete the menu entry and keep the record.
+
+## Setup
+
+**Setup** is available in both hosts, also in sample mode. It opens by itself once per start when all of these are true: the first scan succeeded, no catalog exists, no recovery blocks writes, the scope is user-wide, and you have not started a search or selection. **Open Setup on start** saves your choice in `$XDG_CONFIG_HOME/sync-agent-skills/setup.json`. An unreadable or invalid file counts as no choice.
+
+Progress comes from the current scan and is not stored. Each client shows these states:
+
+| State | Meaning |
+| --- | --- |
+| Not linked | The client was found, but no catalog skill is assigned to it |
+| Configured | A catalog skill is assigned, or a native setting is saved |
+| Inspect first | Support depends on facts that need the explicit inspection or preview |
+| Missing | The client or a prerequisite was not found |
+| Needs attention | A recorded native setting changed outside the app |
+| Not supported | The app has no inspected control for this client |
+| Unknown | Files cannot show it, such as what a running session loaded |
+
+Setup runs no client and installs nothing. For Pi and OMP, saved profiles need Node, setup-skills 0.3.1 and pi-utils 0.3.3. A configured setup-skills extension or a shared WebUI store can block native On/Off for the same client, so choose the control you want before you install the extension.
+
+## Light and dark mode
+
+The desktop window follows the `color-scheme` value of the XDG settings portal, also while it is open. Without a portal or a preference there, it follows Qt. It starts dark if neither gives a value. The Omarchy panel uses the Omarchy theme.
 
 ## Linking workflow
 
-1. Approve catalog initialization or metadata-only v1 migration when the startup banner requests it. Inspection remains available before approval and while recovery blocks writes.
+1. Approve catalog initialization or metadata-only v1 migration in **Setup** or from the startup banner. Inspection remains available before approval and while recovery blocks writes.
 2. In **All skills**, select one or more original skills. Use **Scope & sources** for additional collection folders or project scope.
 3. Choose **Link selected…**, or **Link from path…** for one original skill folder or Markdown file. **Add to catalog…** retains selected sources without deploying them.
 4. Select the destination environments and choose **Review changes**.
@@ -100,7 +141,7 @@ Unlinking inspects link text and metadata without following the source. It can r
 
 The **Library** is a source catalog, not a collection of content copies.
 
-In both **All skills** and **Library**, a persistent accent outline and **LINKED** marker identify skills with intact manager-owned links. The **Linked to** badges highlight each verified harness. These markers remain visible without selecting the row; the selection checkbox and fill are separate.
+In both **All skills** and **Library**, a **LINKED** marker identifies skills with intact manager-owned links. The **Linked to** badges highlight each verified harness. These markers remain visible without selecting the row; the selection checkbox, side stripe and fill are separate.
 
 Warning badges identify targets that need attention. A failed target does not hide other healthy links. Source edits can show **SOURCE CHANGED** alongside intact link badges because linked content is live. Invalid or missing sources and damaged standalone adapters do not receive healthy-link badges.
 
@@ -166,6 +207,6 @@ Do not restart, disable or remove the plugin during apply. Its own close button 
 
 Omarchy's plugin removal removes code and enablement, not original skills, native links, state or separately added menu entries. Use **Library > Unlink…** before removing the app if you want its managed links gone. Removing links is not guaranteed to hide an inherited skill from every client.
 
-Do not remove catalog storage while native links depend on standalone adapters. Restore native restriction changes before deleting their records. Review retained data before any manual deletion. If you added a menu shortcut yourself, remove it separately, preserving other entries and symlinks.
+Do not remove catalog storage while native links depend on standalone adapters. Restore native restriction changes before deleting their records. Review retained data before any manual deletion. Remove the [application menu entry](#application-menu-entry) or a shortcut you added yourself separately, preserving other entries and symlinks.
 
 Some Quickshell versions retain old component metadata after updates. A versioned runtime directory avoids that issue for manual local installs; otherwise save work and restart the shell/session if the old UI persists.
