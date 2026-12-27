@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
 import tempfile
 
@@ -37,9 +36,10 @@ def _name(item):
 
 
 def _usable(row, binding, identity):
-    """Whether Library's checks, or the entry itself, support this assignment."""
+    """Whether the catalog's own checks support this assignment."""
     issues = row.get("link_issues") or {}
-    if identity in issues:
+    # The catalog applies its own recheck rules to entries without a link issue.
+    if identity in issues or identity in (row.get("assignment_issues") or {}):
         return False
     if identity in (row.get("linked_targets") or []):
         return True
@@ -49,17 +49,13 @@ def _usable(row, binding, identity):
     # check repeats its message in `warnings`; a broken sibling link does not.
     if row.get("link_integrity") == "needs attention" and set(issues.values()) <= set(row.get("warnings") or []):
         return False
-    if binding["exposure"] == "origin":
-        return True
-    try:
-        return (Path(binding["root"]["physical"]) / row["name"] / "SKILL.md").is_file()
-    except (KeyError, OSError, TypeError, ValueError):
-        return False
+    return True
 
 
 def _assignments(library, identity):
-    """Return the usable and broken assignments and whether one is an original."""
+    """Return usable and broken counts, whether one is an original, and broken skills Library does not mark."""
     usable = broken = 0
+    unmarked = []
     origin = False
     for row in library:
         binding = next((value for value in row.get("bindings") or []
@@ -71,17 +67,24 @@ def _assignments(library, identity):
             origin = origin or binding is not None and binding["exposure"] == "origin"
         else:
             broken += 1
-    return usable, broken, origin
+            issue = (row.get("assignment_issues") or {}).get(identity)
+            # A failed source check is a row warning, so Library marks it already.
+            if issue is not None and issue not in (row.get("warnings") or []):
+                unmarked.append(row["name"])
+    return usable, broken, origin, unmarked
 
 
 def _links(item, assignments, scope):
-    usable, broken, origin = assignments
+    usable, broken, origin, unmarked = assignments
     if item["availability"] in ("cloud", "manual"):
         return _feature("Links", "unsupported", "This app has no supported local skill folder. Manage its skills in the app itself.")
     if item["availability"] != "local":
         return _feature("Links", "missing", "The client was not found. Install it before you link skills to it.")
     if broken:
         detail = f"{broken} of {usable + broken} assigned skills cannot be used here. Select each marked skill in Library. Recheck links restores a missing link; Details shows other problems."
+        if unmarked:
+            names = ", ".join(unmarked[:3]) + (f" and {len(unmarked) - 3} more" if len(unmarked) > 3 else "")
+            detail += f" Library does not mark these for this client: {names}. Select each one and use Recheck links to repair it or see why it is refused."
         return _feature("Links", "attention", detail, "repair")
     if usable:
         detail = f"{usable} catalog {'skill is' if usable == 1 else 'skills are'} assigned to this client."
@@ -257,12 +260,14 @@ def save_auto_open(ctx, value) -> dict:
         mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     except (OSError, ValueError, RecursionError) as exc:
         raise SkillError(f"The start choice was not saved, because {path} does not hold readable Setup preferences. Move or repair that file, then try again.") from exc
+    content = (json.dumps({**saved, "autoOpen": value}) + "\n").encode("utf-8")
+    if len(content) > MAX_PREFERENCE:
+        raise SkillError(f"The start choice was not saved, because {path} would grow beyond {MAX_PREFERENCE} bytes and could not be read again. Shorten that file, then try again.")
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".setup-", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump({**saved, "autoOpen": value}, stream)
-            stream.write("\n")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
             os.fchmod(stream.fileno(), mode)
         os.replace(name, path)
     except BaseException:

@@ -10,15 +10,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from omarchy_skills import setup_guide
-from omarchy_skills.common import Context, SkillError
+from omarchy_skills import catalog, manager, setup_guide, storage
+from omarchy_skills.common import Context, SkillError, snapshot
 from omarchy_skills.environments import Client, InstanceSpec, Mode, detect
 from omarchy_skills.gui import Bridge
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-class GuideTests(unittest.TestCase):
+class GuideSandbox(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="skill-manager-guide-")
         self.addCleanup(temp.cleanup)
@@ -49,6 +49,8 @@ class GuideTests(unittest.TestCase):
         client = next(item for item in setup_guide.describe(inventory, scope)["clients"] if item["id"] == identity)
         return client, {feature["name"]: feature for feature in client["features"]}
 
+
+class GuideTests(GuideSandbox):
     def test_no_clients_gives_install_guidance_and_no_actions(self):
         clients = setup_guide.describe(self.inventory())["clients"]
         self.assertFalse([item for item in clients if item["group"] == "detected"])
@@ -116,9 +118,8 @@ class GuideTests(unittest.TestCase):
         client, _ = self.features(self.inventory(library=[good]), "codex")
         self.assertEqual((client["group"], client["links"]), ("missing", {"usable": 0, "broken": 0}))
 
-    def test_originals_and_borrowed_skills_count_without_a_managed_link(self):
+    def test_originals_count_beside_a_broken_sibling_link(self):
         self.client("codex")
-        self.client("claude")
         origin = {"environment_id": "codex", "exposure": "origin"}
         sibling = {"claude": "Link is missing"}
         row = self.row(bindings=[origin], link_issues=sibling, link_integrity="needs attention")
@@ -126,12 +127,6 @@ class GuideTests(unittest.TestCase):
         # A failed source check repeats one message for every assignment.
         row = self.row(bindings=[origin], link_issues=sibling, link_integrity="needs attention", warnings=["Link is missing"])
         self.assertEqual(self.features(self.inventory(library=[row]), "codex")[0]["links"], {"usable": 0, "broken": 1})
-        root = self.home / ".agents/skills"
-        borrowed = self.row(bindings=[{"environment_id": "codex", "exposure": "borrowed", "root": {"physical": str(root)}}])
-        self.assertEqual(self.features(self.inventory(library=[borrowed]), "codex")[0]["links"], {"usable": 0, "broken": 1})
-        (root / "review").mkdir(parents=True)
-        (root / "review/SKILL.md").write_text("x")
-        self.assertEqual(self.features(self.inventory(library=[borrowed]), "codex")[0]["links"], {"usable": 1, "broken": 0})
 
     def test_link_action_needs_a_supported_folder_in_this_scope(self):
         self.client("codex")
@@ -240,6 +235,35 @@ class GuideTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), content)
         self.assertEqual([item.name for item in path.parent.iterdir()], ["setup.json"])
 
+    def test_preference_refuses_to_outgrow_the_reader(self):
+        path = self.ctx.config / "sync-agent-skills/setup.json"
+        target = self.home / "dotfiles/setup.json"
+        for folder in (path.parent, target.parent):
+            folder.mkdir(parents=True)
+        path.symlink_to(target)
+        limit = 64 * 1024
+        saved = len(json.dumps({"pad": "", "autoOpen": False}) + "\n")
+        full = json.dumps({"pad": ""})
+        # The first file is itself at the limit, as in the reported failure.
+        for content in (json.dumps({"pad": "x" * (limit - len(full))}), json.dumps({"pad": "x" * (limit - saved + 1)})):
+            self.assertLessEqual(len(content), limit)
+            target.write_text(content)
+            target.chmod(0o640)
+            before = target.stat()
+            with self.assertRaisesRegex(SkillError, "was not saved.*65536 bytes"):
+                setup_guide.save_auto_open(self.ctx, False)
+            self.assertEqual(target.read_text(), content)
+            self.assertEqual((target.stat().st_ino, target.stat().st_mtime_ns, target.stat().st_mode), (before.st_ino, before.st_mtime_ns, before.st_mode))
+            self.assertTrue(setup_guide.auto_open(self.ctx))
+        pad = "x" * (limit - saved)
+        target.write_text(json.dumps({"pad": pad}))
+        self.assertEqual(setup_guide.save_auto_open(self.ctx, False), {"autoOpen": False})
+        self.assertEqual(target.stat().st_size, limit)
+        self.assertEqual(json.loads(target.read_text()), {"pad": pad, "autoOpen": False})
+        self.assertFalse(setup_guide.auto_open(self.ctx))
+        self.assertTrue(path.is_symlink())
+        self.assertEqual([item.name for item in target.parent.iterdir()], ["setup.json"])
+
     def test_listing_reports_setup_and_writes_nothing(self):
         bridge = Bridge(self.ctx)
         before = sorted(str(path) for path in self.home.rglob("*"))
@@ -265,6 +289,153 @@ class GuideTests(unittest.TestCase):
                                 env={**os.environ, "HOME": str(self.home), "PYTHONPATH": str(hook)}, timeout=20)
         self.assertEqual(result.returncode, 78, result.stderr)
         self.assertIn("python-yaml", result.stderr)
+
+
+class AssignmentTests(GuideSandbox):
+    """Setup counts against a real catalog, before and after a change outside the app."""
+
+    def setUp(self):
+        super().setUp()
+        environment = patch.dict(os.environ, {"PATH": str(self.bin)}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.client("claude")
+        self.root = self.home / ".claude/skills"
+        self.source = self.skill(self.home / "sources/demo")
+        storage.apply(catalog.initialize(self.ctx))
+
+    def skill(self, folder, file="SKILL.md", text="Read the guide."):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / file).write_text(f"---\nname: demo\ndescription: A useful skill.\n---\n\n{text}\n")
+        return folder
+
+    def register(self, path, *clients):
+        storage.apply(catalog.register(self.ctx, [path], list(clients or ["claude"])))
+        return list(catalog.load(self.ctx)["sources"])
+
+    def exposures(self):
+        return {value["environment_id"]: value["exposure"] for value in catalog.load(self.ctx)["bindings"].values()}
+
+    def check(self, usable, broken, identity="claude"):
+        before = snapshot(self.home, links=True)
+        inventory = manager.inventory(self.ctx)
+        self.assertEqual(snapshot(self.home, links=True), before, "Inventory must not write")
+        self.assertFalse(self.ran.exists())
+        client, features = self.features(inventory, identity)
+        self.assertEqual(client["links"], {"usable": usable, "broken": broken})
+        self.assertEqual(features["Links"]["state"], "attention" if broken else "configured")
+        return inventory["library"][0], features["Links"]
+
+    def redirect(self, link, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(folder)
+
+    def test_original_stops_counting_when_the_client_folder_leads_elsewhere(self):
+        self.root.parent.mkdir()
+        first, second = self.home / "first", self.home / "second"
+        self.redirect(self.root, first)
+        ids = self.register(self.skill(first / "demo"))
+        self.assertEqual(self.exposures(), {"claude": "origin"})
+        self.check(1, 0)
+        self.redirect(self.root, second)
+        row, links = self.check(0, 1)
+        self.assertIn("demo", links["detail"])
+        self.assertEqual((row["link_issues"], row["link_integrity"]), ({}, "linked"), "Library keeps its own link status")
+        self.assertTrue(catalog.recheck(self.ctx, ids).changes, "Recheck offers the missing link")
+        storage.apply(catalog.recheck(self.ctx, ids))
+        self.check(1, 0)
+
+    def test_original_still_counts_after_an_equal_alias_is_recreated(self):
+        self.root.parent.mkdir()
+        first, alias = self.home / "first", self.home / "alias"
+        self.redirect(self.root, first)
+        self.register(self.skill(first / "demo"))
+        self.redirect(alias, first)
+        self.redirect(self.root, alias)
+        self.check(1, 0)
+
+    def test_standalone_original_counts_only_in_its_native_folder(self):
+        self.client("pi")
+        root = self.home / ".pi/agent/skills"
+        root.parent.mkdir(parents=True)
+        first = self.home / "first"
+        self.redirect(root, first)
+        self.register(self.skill(first, "demo.md") / "demo.md", "pi")
+        self.assertEqual(self.exposures(), {"pi": "origin"})
+        self.check(1, 0, "pi")
+        self.redirect(root, self.home / "second")
+        self.check(0, 1, "pi")
+
+    def test_borrowed_copy_stops_counting_when_its_contents_change(self):
+        copy = self.skill(self.root / "demo")
+        ids = self.register(self.source)
+        self.assertEqual(self.exposures(), {"claude": "borrowed"})
+        self.check(1, 0)
+        self.skill(copy, text="Something unrelated.")
+        self.check(0, 1)
+        with self.assertRaisesRegex(SkillError, "Unowned destination collision"):
+            catalog.recheck(self.ctx, ids)
+        self.skill(copy)
+        self.check(1, 0)
+        (copy / "extra.txt").write_text("not in the original")
+        self.check(0, 1)
+        self.assertFalse(catalog.load(self.ctx)["deployments"], "A borrowed entry stays unowned")
+
+    def test_borrowed_link_must_lead_to_the_original(self):
+        self.root.mkdir(parents=True)
+        link = self.root / "demo"
+        link.symlink_to(self.source)
+        self.register(self.source)
+        self.assertEqual(self.exposures(), {"claude": "borrowed"})
+        self.check(1, 0)
+        for target in (self.skill(self.home / "other/demo"), self.home / "missing", link):
+            link.unlink()
+            link.symlink_to(target)
+            self.check(0, 1)
+        link.unlink()
+        self.check(0, 1)
+
+    def test_borrowed_copy_with_a_dangling_definition_does_not_count(self):
+        # The same relative link text resolves beside the original only.
+        self.skill(self.home / "sources", "shared.md")
+        source, copy = self.home / "sources/linked", self.root / "demo"
+        for folder in (source, copy):
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").symlink_to("../shared.md")
+        self.skill(self.root, "shared.md")
+        self.register(source)
+        self.assertEqual(self.exposures(), {"claude": "borrowed"})
+        self.check(1, 0)
+        self.skill(self.root, "shared.md", "Something unrelated.")
+        self.check(0, 1)
+        (self.root / "shared.md").unlink()
+        self.check(0, 1)
+
+    def test_managed_link_must_be_in_the_folder_the_client_uses_now(self):
+        self.register(self.source)
+        self.assertEqual(self.exposures(), {"claude": "managed"})
+        self.check(1, 0)
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home / "work")}):
+            row, _ = self.check(0, 1)
+        self.assertEqual(row["linked_targets"], ["claude"])
+        self.check(1, 0)
+
+    def test_failed_original_is_not_described_as_unmarked(self):
+        self.register(self.skill(self.root / "demo"))
+        (self.root / "demo/SKILL.md").unlink()
+        row, links = self.check(0, 1)
+        self.assertEqual(row["link_integrity"], "needs attention")
+        self.assertNotIn("does not mark", links["detail"])
+
+    def test_missing_client_folders_are_not_inspected(self):
+        self.skill(self.root / "demo")
+        self.register(self.source)
+        (self.bin / "claude").unlink()
+        with patch.object(catalog, "_verify_assignment", side_effect=AssertionError("inspected")):
+            client, _ = self.features(manager.inventory(self.ctx), "claude")
+        self.assertEqual((client["group"], client["links"]), ("missing", {"usable": 0, "broken": 0}))
 
 
 if __name__ == "__main__":

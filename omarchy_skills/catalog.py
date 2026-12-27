@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import environments as envs, manager
-from .common import Context, SkillError, digest, json_node, node_bytes, snapshot, symlink_node
+from .common import Context, SkillError, digest, file_node, json_node, node_bytes, read_bytes, snapshot, symlink_node
 from .paths import SkillRoot, resolve_skill_root
 from .skills import check_existing_name, discover, inspect_source
 from .storage import Plan, _pending, entry_identity
@@ -400,21 +400,70 @@ def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
     return _finish(plan, data)
 
 
-def _candidate(plan, environment_id):
-    environment = next((item for item in plan.registry.configured_local if item.spec.instance_id == environment_id), None)
+def _destination(ctx, registry, environment_id):
+    environment = next((item for item in registry.configured_local if item.spec.instance_id == environment_id), None)
     if environment is None or environment.spec.client not in LINK_CLIENTS or environment.availability in (envs.Availability.CLOUD, envs.Availability.MANUAL):
         raise SkillError(f"No supported local link destination for {environment_id}; account, remote, manual and T3 profiles require a separate adapter")
-    candidates = [root for root in environment.roots if root.destination_candidate and root.scope.value == plan.ctx.scope]
+    candidates = [root for root in environment.roots if root.destination_candidate and root.scope.value == ctx.scope]
     if not candidates:
         raise SkillError(f"No verified safe destination candidate for {environment_id}")
     candidate = candidates[0]
     if candidate.evidence.error:
         raise SkillError(f"Unreadable destination evidence for {environment_id}")
-    root = resolve_skill_root(candidate.evidence.path, plan.ctx.project or plan.ctx.home)
-    _scope_root(plan.ctx, root)
+    root = resolve_skill_root(candidate.evidence.path, ctx.project or ctx.home)
+    _scope_root(ctx, root)
+    return root
+
+
+def _candidate(plan, environment_id):
+    root = _destination(plan.ctx, plan.registry, environment_id)
     if root not in plan.roots:
         plan.roots.append(root)
     return root
+
+
+def _link_target(ctx, source_id, record, source):
+    if record["adapter"]:
+        return Path(record["adapter"]["path"])
+    return source.directory if source.kind == "directory" else ctx.state / "adapters" / source_id
+
+
+def _is_origin(registry, environment_id, source, root):
+    if source.kind == "directory":
+        return root.physical / source.name == source.directory
+    environment = next(item for item in registry.configured_local if item.spec.instance_id == environment_id)
+    return environment.spec.client in (envs.Client.PI, envs.Client.OMP) and source.directory == root.physical
+
+
+def _is_equivalent(source, target, destination, current):
+    if current["kind"] == "symlink":
+        return destination.resolve(strict=False) == target.resolve(strict=False)
+    return source.kind == "directory" and current["kind"] == "dir" and manager.content_digest(current) == manager.content_digest(source.tree)
+
+
+def _verify_assignment(ctx, registry, data, binding, source):
+    """Raise unless the client's current skill folder still provides this source. Reads only."""
+    environment_id, source_id = binding["environment_id"], binding["source_id"]
+    record = data["sources"][source_id]
+    root = _destination(ctx, registry, environment_id)
+    destination = root.physical / record["name"]
+    if binding["deployment_id"] is not None:
+        deployment = data["deployments"][binding["deployment_id"]]
+        if Path(deployment["path"]) != destination:
+            raise SkillError(f"Owned destination root changed; the client now uses {root.logical}")
+        if deployment["kind"] == "legacy-copy":
+            manager._check_owned(destination, deployment["hash"])
+        return
+    if _is_origin(registry, environment_id, source, root):
+        return
+    current = snapshot(destination, links=True)
+    if current is None:
+        raise SkillError(f"The skill is no longer in the client's skill folder: {destination}")
+    if not _is_equivalent(source, _link_target(ctx, source_id, record, source), destination, current):
+        raise SkillError(f"The unowned entry no longer matches the original: {destination}")
+    # Equal link text can still dangle or lead elsewhere from another folder.
+    if digest(file_node(read_bytes((destination / "SKILL.md").resolve(strict=True), 1024 * 1024))) != source.entry_hash:
+        raise SkillError(f"The unowned entry does not lead to the original instructions: {destination}")
 
 
 def _scope_root(ctx, root):
@@ -478,12 +527,8 @@ def _attach_one(plan, data, source_id, record, source, environment_id):
     for binding in data["bindings"].values():
         if binding["environment_id"] == environment_id and binding["source_id"] != source_id and binding["intent"] == "on" and data["sources"][binding["source_id"]]["name"] == source.name:
             raise SkillError("Same-name source collision in selected environment; detach the other source first")
-    target = source.directory if source.kind == "directory" else plan.ctx.state / "adapters" / source_id
-    if record["adapter"]:
-        target = Path(record["adapter"]["path"])
-    origin = source.kind == "directory" and destination == source.directory
-    selected_environment = next(item for item in plan.registry.configured_local if item.spec.instance_id == environment_id)
-    origin = origin or (source.kind == "standalone" and selected_environment.spec.client in (envs.Client.PI, envs.Client.OMP) and source.directory == root.physical)
+    target = _link_target(plan.ctx, source_id, record, source)
+    origin = _is_origin(plan.registry, environment_id, source, root)
     if destination.is_relative_to(source.directory) and not origin:
         raise SkillError("A destination inside its source would create a resource cycle")
     deployment = next(((key, item) for key, item in data["deployments"].items() if item["path"] == str(destination)), None)
@@ -499,9 +544,7 @@ def _attach_one(plan, data, source_id, record, source, environment_id):
     elif not origin:
         current = snapshot(destination, links=True)
         if current is not None:
-            equivalent = (current["kind"] == "symlink" and destination.resolve(strict=False) == target.resolve(strict=False))
-            equivalent = equivalent or (source.kind == "directory" and current["kind"] == "dir" and manager.content_digest(current) == manager.content_digest(source.tree))
-            if not equivalent:
+            if not _is_equivalent(source, target, destination, current):
                 raise SkillError(f"Unowned destination collision; originals and entries remain unchanged: {destination}")
             exposure = "borrowed"
             _guard_entry(plan, destination)
@@ -764,8 +807,10 @@ def inventory(ctx, extra=None, *, instances=(), environ=None):
             discovered_files.setdefault(str(path.resolve(strict=True)), []).append(item)
         except (OSError, RuntimeError, ValueError):
             pass
+    # Clients that are not installed cannot use an assignment, so their folders stay unread.
+    installed = {item.spec.instance_id for item in registry.configured_local if item.availability is envs.Availability.LOCAL}
     for source_id, record in data["sources"].items():
-        warnings, issues, linked_targets = [], {}, []
+        warnings, issues, linked_targets, assignment_issues, source = [], {}, [], {}, None
         status, description = "legacy copy" if record["kind"] == "legacy-copy" else "retained", ""
         if record["kind"] != "legacy-copy":
             try:
@@ -794,18 +839,29 @@ def inventory(ctx, extra=None, *, instances=(), environ=None):
                         issues[environment_id] = str(exc)
                         status = "needs attention"
             except (SkillError, OSError, RuntimeError, ValueError) as exc:
-                status = "needs attention"
+                status, source = "needs attention", None
                 warnings = [str(exc)]
                 issues = {binding["environment_id"]: str(exc) for binding in data["bindings"].values()
                           if binding["source_id"] == source_id and binding["deployment_id"] is not None}
         bindings = [value for value in discovered["bindings"] if value["source_id"] == source_id]
+        for binding in bindings:
+            environment_id = binding["environment_id"]
+            if binding["exposure"] == "detached" or environment_id not in installed or environment_id in issues:
+                continue
+            if source is None and record["kind"] != "legacy-copy":
+                assignment_issues[environment_id] = warnings[0]
+                continue
+            try:
+                _verify_assignment(ctx, registry, data, binding, source)
+            except (SkillError, OSError, RuntimeError, ValueError) as exc:
+                assignment_issues[environment_id] = str(exc)
         row = {"id": source_id, "source_id": source_id, "name": record["name"], "source": record["path"],
                "description": description, "mode": "copy" if record["kind"] == "legacy-copy" else "link",
                "source_kind": record["kind"], "legacy_copy": record["kind"] == "legacy-copy",
                "integrity": status, "warnings": warnings, "provenance": record["provenance"],
                "owned_targets": sorted(binding["environment_id"] for binding in bindings if binding["deployment_id"]),
                "linked_targets": sorted(set(linked_targets)), "link_issues": issues, "link_integrity": status,
-               "bindings": bindings, "runtime_status": "not verified", "exposure": "unverified"}
+               "assignment_issues": assignment_issues, "bindings": bindings, "runtime_status": "not verified", "exposure": "unverified"}
         discovered["library"].append(row)
         candidates = discovered_directories if record["kind"] == "directory" else discovered_files
         for item in candidates.get(record["canonical"], []):
