@@ -164,6 +164,48 @@ class SetupTests(unittest.TestCase):
         item = self.window.activeFocusItem()
         return item.objectName() if item else ""
 
+    def test_catalog_review_filters_only_the_display_and_resets_on_reopen(self):
+        backend = Backend(self.inventory(2))
+        content = self.open(backend)
+        self.window.resize(760, 640)
+        sources = [{"name": "demo", "path": f"/skills/{i}/SKILL.md", "added": i != 0,
+                    "notes": ["Requires Python", "<b>Manual only</b>"] if i == 208 else []} for i in range(209)]
+        preview = {"catalogSources": sources, "title": "Register original sources", "warnings": [],
+                   "changes": [{"path": "/catalog/state.json", "reason": "metadata", "action": "update"}]}
+        content.setProperty("previewOperation", "register")
+        backend.completed.emit({"preview": preview, "token": "catalog-token"})
+        QTest.qWait(60)
+        self.assertIn("208 new", self.text("catalogCounts"))
+        self.assertIn("/catalog/state.json", self.text("catalogFile"))
+        listing = self.item("catalogList")
+        self.assertEqual(listing.property("count"), 209)
+        listing.forceActiveFocus()
+        for _ in range(15):
+            QTest.keyClick(self.window, Qt.Key.Key_Down)
+        QTest.qWait(100)
+        self.assertGreater(listing.property("contentY"), listing.property("originY"))
+        self.press("catalogNotes")
+        self.assertEqual(self.item("catalogList").property("count"), 1)
+        self.assertEqual(self.text("catalogSourcePath"), "/skills/208/SKILL.md")
+        self.assertIn("209", self.text("catalogApproval"))
+        field = self.item("catalogSearch")
+        field.setProperty("text", "absent")
+        QTest.qWait(30)
+        self.assertEqual(self.item("catalogList").property("count"), 0)
+        self.assertIsNotNone(self.item("catalogEmpty"))
+        field.setProperty("text", "python")
+        QTest.qWait(30)
+        self.assertEqual(self.item("catalogList").property("count"), 1)
+        self.assertEqual([r["action"] for r in backend.requests], ["list"])
+        self.press("applyChanges")
+        self.assertEqual(backend.requests[-1]["token"], "catalog-token")
+        self.assertEqual(backend.requests[-1]["action"], "apply")
+        content.setProperty("preview", None)
+        backend.completed.emit({"preview": {**preview, "changes": []}, "token": "second"})
+        QTest.qWait(60)
+        self.assertEqual(self.item("catalogList").property("count"), 209)
+        self.assertFalse(self.item("applyChanges").property("enabled"))
+
     def test_new_user_starts_in_setup_once_without_any_write_request(self):
         backend = Backend(self.inventory())
         content = self.open(backend)

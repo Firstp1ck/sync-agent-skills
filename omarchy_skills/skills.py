@@ -13,6 +13,7 @@ from .codex_plugins import plugin_skill_roots
 from .common import Context, MAX_BYTES, MAX_DEPTH, MAX_FILES, SkillError, digest, file_node, read_bytes, snapshot, symlink_node
 
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+COMPATIBILITY_NOTICE = "Compatibility is unverified. You may need to set up tools, runtimes or permissions separately."
 
 
 class FrontmatterLoader(yaml.BaseLoader):
@@ -73,19 +74,19 @@ def validate(path: Path) -> dict:
             raise SkillError("description must contain 1–1024 characters")
         result["description"] = description
         if file.parent.name != name:
-            result["warnings"].append("Folder name differs from frontmatter; sharing uses the declared skill name")
+            result["warnings"].append("The folder has a different name. Links use the name declared in the skill.")
         if not body.strip():
             result["warnings"].append("The skill has no instructions below its frontmatter")
         portable = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
         extras = sorted(set(data) - portable)
         if extras:
-            result["warnings"].append("Tool-specific frontmatter may be ignored elsewhere: " + ", ".join(extras))
+            result["warnings"].append("Other tools may ignore " + ", ".join(extras) + ".")
         if data.get("disable-model-invocation") == "true":
-            result["warnings"].append("Source requests manual invocation; sharing preserves that preference")
+            result["warnings"].append("The author requests manual use. Sharing preserves that preference.")
         if data.get("compatibility"):
             result["warnings"].append("Declared compatibility: " + str(data["compatibility"])[:1000])
         if re.search(r"(?:~|/home/[^/\s]+)/|\$\{?(?:CLAUDE|PI|CODEX)_|\b(?:hyprwiki_|archwiki_|repo_explorer_|questionnaire\b|pi install)", text):
-            result["warnings"].append("Instructions reference local paths or tool-specific commands; review before reuse")
+            result["warnings"].append("Check local paths and tool-specific commands before using this skill elsewhere.")
         if re.search(r"^!`|context:\s*fork|allowed-tools:", text, re.M):
             result["warnings"].append("Execution, subagent or permission semantics differ between tools")
         for parent in list(file.parent.resolve().parents)[:5] + [file.parent.resolve()]:
@@ -156,7 +157,7 @@ def inspect_source(path: Path, tools: list[str] | None = None) -> SkillSource:
         info["warnings"].append("Claude-specific execution or context syntax may not be honored by other harnesses.")
     if any(tool != "codex" for tool in selected) and re.search(r"\bimage_gen\b|\$CODEX_HOME", text):
         info["warnings"].append("Codex-specific tools or paths appear in this skill; other harnesses may require an explicitly configured equivalent.")
-    info["warnings"].append("Compatibility is unverified. Skill names, frontmatter and instructions remain unchanged; required tools, runtimes and permissions are not supplied automatically.")
+    info["warnings"].append(COMPATIBILITY_NOTICE)
     return SkillSource(info["name"], info["description"], file, file.parent, kind, tree, info["warnings"], digest(file_node(entry)))
 
 

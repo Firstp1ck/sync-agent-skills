@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .common import (Context, SkillError, TOOLS, digest, exists, file_node, json_node,
                      node_bytes, snapshot, symlink_node)
-from .skills import SkillSource, check_existing_name, check_name, discover, inspect_source
+from .skills import COMPATIBILITY_NOTICE, SkillSource, check_existing_name, check_name, discover, inspect_source
 from .storage import Plan
 
 
@@ -204,7 +204,7 @@ def _deploy(plan: Plan, source: SkillSource, record: dict, tools: list[str]):
 
 def _warnings(plan: Plan, source: SkillSource):
     for warning in source.warnings:
-        if warning.startswith("Compatibility is unverified."):
+        if warning == COMPATIBILITY_NOTICE:
             if warning not in plan.warnings:
                 plan.warnings.append(warning)
         else:

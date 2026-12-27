@@ -12,7 +12,7 @@ from pathlib import Path
 from . import environments as envs, manager
 from .common import Context, SkillError, digest, file_node, json_node, node_bytes, read_bytes, snapshot, symlink_node
 from .paths import SkillRoot, resolve_skill_root
-from .skills import check_existing_name, discover, inspect_source
+from .skills import COMPATIBILITY_NOTICE, check_existing_name, discover, inspect_source
 from .storage import Plan, entry_identity
 
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -265,6 +265,7 @@ class CatalogPlan(Plan):
         self.environ = dict(environ) if environ is not None else None
         self.registry = envs.detect(ctx, instances=instances, environ=self.environ) if registry else None
         self._preflight_checks = 0
+        self.catalog_sources = []
 
     def verify_roots(self):
         super().verify_roots()
@@ -283,6 +284,12 @@ class CatalogPlan(Plan):
 
     def preview(self):
         value = super().preview()
+        if self.catalog_sources:
+            # Older views read compatibilityWarnings. Keep that fallback, but
+            # exclude its contents from general warnings to stay within the bridge limit.
+            compatibility = set(value["compatibilityWarnings"])
+            value["warnings"] = [note for note in value["warnings"] if note not in compatibility]
+            value["catalogSources"] = self.catalog_sources
         if self.registry is not None:
             value.update(environmentSnapshot=self.registry.as_dict(), environmentFingerprint=self.registry.fingerprint)
         value.update(runtimeVerification="not verified", activation="unchanged")
@@ -374,7 +381,8 @@ def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
         source = inspect_source(logical)
         canonical = str(source.directory if source.kind == "directory" else source.file.resolve(strict=True))
         record = next((value for value in data["sources"].values() if value["canonical"] == canonical and value["kind"] == source.kind), None)
-        if record is None:
+        added = record is None
+        if added:
             source_id = "src_" + uuid.uuid4().hex
             record = {"name": source.name, "path": str(source.file), "canonical": canonical, "kind": source.kind,
                       "hash": source.fingerprint, "provenance": [], "adapter": None}
@@ -388,10 +396,18 @@ def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
         source_id = next(key for key, value in data["sources"].items() if value is record)
         if source_id not in registered:
             registered.append(source_id)
+            if environment_ids is None:
+                # Group by the resolved source, since different originals can share a name.
+                plan.catalog_sources.append({"name": source.name, "path": str(source.file), "added": added,
+                                             "notes": [note for note in source.warnings if note != COMPATIBILITY_NOTICE]})
             for environment_id in dict.fromkeys(environment_ids or []):
                 _attach_one(plan, data, source_id, record, source, environment_id)
-    plan.warnings.append("Registration retains originals without deploying or executing them. Future linked edits remain live.")
-    return _finish(plan, data)
+    _finish(plan, data)
+    if environment_ids is not None:
+        plan.warnings.append("Registration retains originals without deploying or executing them. Future linked edits remain live.")
+    elif plan.changes:
+        plan.warnings.insert(0, "Saves source paths in your Library. No skills are copied, linked or run. Existing links stay live.")
+    return plan
 
 
 def _destination(ctx, registry, environment_id):
