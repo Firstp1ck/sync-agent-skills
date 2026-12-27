@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 import test_v2_desktop as v2
-from omarchy_skills import setup_guide
-from omarchy_skills.common import Context
+from omarchy_skills import catalog, environments, runtime_policy, setup_guide, storage
+from omarchy_skills.common import Context, digest, json_node, snapshot
 from omarchy_skills.environments import detect
 
 if v2.HAS_QT:
@@ -76,6 +76,9 @@ class SetupTests(unittest.TestCase):
             "PATH": str(self.bin), "QML_DISABLE_DISK_CACHE": "1"})
         environment.start()
         self.addCleanup(environment.stop)
+        # The worker inherits this environment, so the developer's client overrides must not reach it.
+        for key in {*runtime_policy.OVERRIDES, *environments._ENV_KEYS} - {"PATH"}:
+            os.environ.pop(key, None)
         self.app = QGuiApplication.instance() or QGuiApplication([])
         self.app.setQuitOnLastWindowClosed(False)
         self.diagnostics, self.engines, self.workers, self.kept = [], [], [], []
@@ -356,7 +359,15 @@ Item { property alias light: theme.light; property color outline: mark.border.co
         self.assertIsNone(self.item("addMenuEntry"))
         self.assertEqual(self.focused(), "setupLeave")
 
-    def bridge(self, **options):
+    def bridge(self, *, node=None, **options):
+        if node is not None:
+            # Setup looks Node up on Python's fixed system path, so the worker gets its own.
+            folder = self.home / "system-bin"
+            folder.mkdir(exist_ok=True)
+            if node:
+                (folder / "node").write_text("#!/bin/sh\nexit 1\n")
+                (folder / "node").chmod(0o755)
+            options["command"] = [sys.executable, "-c", f"import os\nos.defpath = {str(folder)!r}\n" + transport.START]
         worker = transport.DesktopBackend(**options)
         self.workers.append(worker)
         return worker
@@ -368,7 +379,7 @@ Item { property alias light: theme.light; property color outline: mark.border.co
         source = self.home / "originals/review"
         source.mkdir(parents=True)
         (source / "SKILL.md").write_text("---\nname: review\ndescription: Review a change.\n---\n\nText.\n")
-        backend = self.bridge()
+        backend = self.bridge(node=True)
         menu = MenuEntry(backend)
         content = self.open(backend, menu=menu)
         catalog = self.home / ".local/share/omarchy-skill-manager/state.json"
@@ -445,6 +456,101 @@ Item { property alias light: theme.light; property color outline: mark.border.co
         QTest.qWait(40)
         self.assertEqual((self.home / ".claude/skills/review").resolve(), source.resolve())
         self.assertEqual(self.text("setupProgress"), "5 of 5 steps done")
+
+    def test_profile_action_follows_node_and_launch_overrides(self):
+        (self.bin / "pi").write_text("#!/bin/sh\nexit 1\n")
+        (self.bin / "pi").chmod(0o755)
+        for node, override, state in ((False, {}, "Missing"), (True, {"OMP_PROFILE": "work"}, "Not supported"), (True, {}, "Check first")):
+            with self.subTest(node=node, override=override), patch.dict(os.environ, override):
+                self.open(self.bridge(node=node))
+                self.press("setupClient-pi")
+                self.assertEqual(self.text("setupState-pi-Saved profile"), state)
+                self.assertEqual(self.item("setupFeature-pi-profile") is not None, state == "Check first")
+
+    def migrated_copy(self):
+        """Migrate one v1 copy for Cursor and return it with its original."""
+        for name in ("cursor", "claude"):
+            (self.bin / name).write_text("#!/bin/sh\nexit 1\n")
+            (self.bin / name).chmod(0o755)
+        ctx = Context(self.home, self.home / ".config", self.home / ".local/share")
+        source, copy = self.home / "originals/demo", ctx.target("cursor") / "demo"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text("---\nname: demo\ndescription: A sample skill.\n---\n\nText.\n")
+        tree = snapshot(source)
+        storage.replace(copy, tree)
+        storage.replace(ctx.state / "library/demo", tree)
+        storage.replace(ctx.state / "state.json", json_node({"version": 1, "policies": [], "skills": {"demo": {
+            "source": str(source / "SKILL.md"), "hash": digest(tree), "targets": {"cursor": digest(tree)}, "destinations": {"cursor": str(copy)}}}}))
+        storage.apply(catalog.migrate(ctx))
+        return source, copy
+
+    def test_migrated_copy_leads_to_a_new_original_and_a_link(self):
+        source, copy = self.migrated_copy()
+        before = snapshot(copy)
+        backend = self.bridge()
+        content = self.open(backend)
+        self.press("openSetup")
+        self.assertEqual(self.text("setupProgress"), "3 of 5 steps done")
+        self.assertIsNone(self.item("setupAction-browse"), "The managed copy is not an original")
+        self.press("setupAction-library")
+        self.assertEqual(content.property("tab"), 1)
+        self.assertIn("legacy copy", content.property("message"))
+        self.press("openSetup")
+        self.press("setupClient-claude")
+        for action in ("link", "native"):
+            self.assertEqual(self.text("setupFeature-claude-" + action), "Add an original…")
+            self.press("setupFeature-claude-" + action)
+            self.assertEqual(content.property("dialog"), "import")
+            self.escape()
+            self.assertEqual(self.focused(), "setupFeature-claude-" + action)
+        self.press("setupFeature-claude-link")
+        content.setProperty("importPath", str(source))
+        content.toggleEnvironment("claude")
+        content.submitShare()
+        self.wait(lambda: not backend.busy)
+        self.press("applyChanges")
+        self.wait(lambda: not backend.busy and not content.property("preview"))
+        content.navigate(6)
+        QTest.qWait(40)
+        self.assertEqual((self.home / ".claude/skills/demo").resolve(), source.resolve())
+        self.assertEqual(snapshot(copy), before)
+        self.assertEqual(self.text("setupProgress"), "5 of 5 steps done")
+        # The mixed catalog has an original, so both actions lead to Library again.
+        for action in ("library", "native"):
+            self.press("setupFeature-claude-" + action)
+            self.assertEqual(content.property("tab"), 1)
+            self.assertIn("Legacy copies", content.property("message"))
+            self.press("openSetup")
+
+    def test_adding_an_original_warns_about_discovered_legacy_copies(self):
+        inventory = self.client_inventory(2, "codex")
+        inventory["library"] = [{**inventory["library"][0], "mode": "copy"}]
+        inventory["setup"]["legacyCopies"] = [inventory["skills"][0]["path"]]
+        content = self.open(Backend(inventory))
+        for action in ("setupAction-browse", "setupFeature-codex-link", "setupFeature-codex-native"):
+            content.navigate(6)
+            QTest.qWait(30)
+            if action.startswith("setupFeature") and self.item(action) is None:
+                self.press("setupClient-codex")
+            self.press(action)
+            self.assertEqual(content.property("tab"), 0)
+            self.assertIn("original-1/SKILL.md", content.property("message"))
+            self.assertNotIn("original-2", content.property("message"))
+
+    def test_modified_migrated_copy_is_explained_in_details(self):
+        _, copy = self.migrated_copy()
+        (copy / "SKILL.md").write_text("user edit")
+        content = self.open(self.bridge())
+        self.press("openSetup")
+        self.press("setupClient-cursor")
+        self.press("setupFeature-cursor-repair")
+        self.assertEqual(content.property("tab"), 1)
+        content.selectAll()
+        content.showDetails(content.property("inventoryData")["library"][0])
+        QTest.qWait(40)
+        for text in ("cursor", "externally modified", str(copy)):
+            self.assertIn(text, self.text("detailIssues"))
+        self.assertEqual((copy / "SKILL.md").read_text(), "user edit")
 
     def test_demo_backend_keeps_browsing_and_adds_no_menu_entry(self):
         content = self.open(self.bridge(demo=True), demo=True)

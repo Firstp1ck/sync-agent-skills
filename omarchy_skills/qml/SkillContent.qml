@@ -72,8 +72,10 @@ Item {
     property bool rescanFailed: false
     property bool setupOffered: false
     readonly property var setupGuide: inventoryData.setup || ({})
+    // Legacy copies stay reviewable, but no link or native action accepts them.
+    readonly property var linkableLibrary: (inventoryData.library || []).filter(function(row) { return row.mode !== "copy" })
     readonly property var setupSteps: {
-        let library = inventoryData.library || []
+        let library = linkableLibrary
         let clients = environments.filter(function(item) { return item.availability === "local" })
         let local = clients.map(function(item) { return item.spec.instance_id })
         // A backend without Setup details reports only verified managed links.
@@ -151,6 +153,10 @@ Item {
         return (row.provenance || row.locations || []).map(function(origin) {
             return typeof origin === "string" ? origin : origin.path || origin.source || "Unspecified origin"
         }).join("\n") || "No additional provenance recorded."
+    }
+    function assignmentIssueText(row) {
+        let issues = row.assignment_issues || ({})
+        return Object.keys(issues).map(function(id) { return "Needs attention for " + root.environmentName(id) + ":\n" + issues[id] }).join("\n\n")
     }
     function bindingText(row) {
         return (row.bindings || []).map(function(binding) {
@@ -917,6 +923,7 @@ Item {
                             Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? (root.detailRow.tools ? "Found for: " + (root.detailRow.tools.join(", ") || "no tool locations") : (root.detailRow.mode === "copy" ? "Legacy copies for: " : "Recorded target bindings for: ") + ((root.detailRow.owned_targets || []).join(", ") || "none")) : ""; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.errors ? root.detailRow.errors.join("\n\n") : ""; color: root.theme.urgent }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.warnings ? root.detailRow.warnings.join("\n\n") : ""; color: root.secondaryText }
+                            Label { theme: root.theme; objectName: "detailIssues"; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow ? root.assignmentIssueText(root.detailRow) : ""; color: root.theme.urgent }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1 && root.inventoryData.schemaVersion === 2; text: root.detailRow ? "Source ID: " + (root.detailRow.source_id || root.detailRow.id || "unknown") : ""; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? "Environment bindings:\n" + root.bindingText(root.detailRow) : ""; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? "Provenance:\n" + root.provenanceText(root.detailRow) : ""; color: root.secondaryText }

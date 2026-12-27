@@ -53,8 +53,8 @@ def _usable(row, binding, identity):
 
 
 def _assignments(library, identity):
-    """Return usable and broken counts, whether one is an original, and broken skills Library does not mark."""
-    usable = broken = 0
+    """Return usable, broken and legacy copy counts, whether one is an original, and broken skills Library does not mark."""
+    usable = broken = legacy = 0
     unmarked = []
     origin = False
     for row in library:
@@ -63,6 +63,10 @@ def _assignments(library, identity):
         if binding is None and identity not in (row.get("linked_targets") or []) and identity not in (row.get("link_issues") or {}):
             continue
         if _usable(row, binding, identity):
+            # A legacy copy cannot be linked or switched, so it completes no step.
+            if row.get("mode") == "copy":
+                legacy += 1
+                continue
             usable += 1
             origin = origin or binding is not None and binding["exposure"] == "origin"
         else:
@@ -71,26 +75,27 @@ def _assignments(library, identity):
             # A failed source check is a row warning, so Library marks it already.
             if issue is not None and issue not in (row.get("warnings") or []):
                 unmarked.append(row["name"])
-    return usable, broken, origin, unmarked
+    return usable, broken, legacy, origin, unmarked
 
 
 def _links(item, assignments, scope):
-    usable, broken, origin, unmarked = assignments
+    usable, broken, legacy, origin, unmarked = assignments
     if item["availability"] in ("cloud", "manual"):
         return _feature("Links", "unsupported", "This app has no supported local skill folder. Manage its skills in the app itself.")
     if item["availability"] != "local":
         return _feature("Links", "missing", "The client was not found. Install it before you link skills to it.")
     if broken:
-        detail = f"{broken} of {usable + broken} assigned skills cannot be used here. Select each affected skill in Library. For links, use Recheck links to restore a missing link or see why it is refused. For legacy copies, open Details."
+        detail = f"{broken} of {usable + broken + legacy} assigned skills cannot be used here. Select each affected skill in Library. For links, use Recheck links to restore a missing link or see why it is refused. For legacy copies, open Details."
         if unmarked:
             names = ", ".join(unmarked[:3]) + (f" and {len(unmarked) - 3} more" if len(unmarked) > 3 else "")
             detail += f" Library does not mark these for this client: {names}."
         return _feature("Links", "attention", detail, "repair")
+    copies = f" {legacy} legacy {'copy remains' if legacy == 1 else 'copies remain'} in its folder. To replace one, choose Legacy cleanup in Library first, then link its original." if legacy else ""
     if usable:
         detail = f"{usable} catalog {'skill is' if usable == 1 else 'skills are'} assigned to this client."
         if origin:
             detail += " A skill that is already in its folder needs no link."
-        return _feature("Links", "configured", detail, "library")
+        return _feature("Links", "configured", detail + copies, "library")
     # The same choice as catalog._candidate, which decides again in the preview.
     destination = next((root for root in item["roots"] if root["destination_candidate"] and root["scope"] == scope), None)
     if item["spec"]["client"] not in LINK_CLIENTS or destination is None:
@@ -99,7 +104,7 @@ def _links(item, assignments, scope):
         return _feature("Links", "unsupported", "SyncAgentSkills has no supported link folder for this client in this scope. " + step)
     if destination["evidence"]["error"]:
         return _feature("Links", "attention", f"The skill folder cannot be read: {destination['evidence']['path']}. Check its permissions, then recheck.")
-    return _feature("Links", "available", "No catalog skill is linked yet.", "link")
+    return _feature("Links", "available", "No catalog skill is linked yet." + copies, "link")
 
 
 def _native(item, cells):
@@ -188,6 +193,13 @@ def _shared(item, configured):
     return sorted(_name(other) for other in configured if other is not item and own & roots(other))
 
 
+def _legacy_copies(inventory):
+    """Return discovered skill paths that are managed legacy copies, so Setup does not offer them as originals."""
+    # A copy that was replaced by a link leads to an original, which stays on offer.
+    owned = {value["path"] for value in inventory.get("deployments") or [] if value["kind"] == "legacy-copy" and not os.path.islink(value["path"])}
+    return [row["path"] for row in inventory.get("skills") or [] if os.path.realpath(os.path.dirname(row["path"])) in owned] if owned else []
+
+
 def describe(inventory: dict, scope: str = "user") -> dict:
     """Return client facts with states missing, available, configured, unsupported, inspect, attention or unknown."""
     entries = (inventory.get("environments") or {}).get("environments", [])
@@ -219,7 +231,7 @@ def describe(inventory: dict, scope: str = "user") -> dict:
                          if group != "missing" else "The client was not found."),
             ],
         })
-    return {"clients": clients, "node": node}
+    return {"clients": clients, "node": node, "legacyCopies": _legacy_copies(inventory)}
 
 
 def _preference(ctx):

@@ -12,6 +12,10 @@ ColumnLayout {
     readonly property var detected: clients.filter(function(client) { return client.group === "detected" })
     readonly property var missing: clients.filter(function(client) { return client.group === "missing" })
     readonly property var separate: clients.filter(function(client) { return client.group === "separate" })
+    readonly property bool linkable: host.linkableLibrary.length > 0
+    readonly property int legacyCount: (host.inventoryData.library || []).length - host.linkableLibrary.length
+    readonly property var legacyPaths: guide.legacyCopies || []
+    readonly property var originals: (host.inventoryData.skills || []).filter(function(row) { return view.legacyPaths.indexOf(row.path) < 0 })
     readonly property int currentStep: host.setupSteps.findIndex(function(step) { return !step.done })
     readonly property bool complete: currentStep < 0
     property var expanded: ({})
@@ -47,10 +51,11 @@ ColumnLayout {
             return found.length ? "Found " + found.join(", ") + ". Finding a client does not show what it loaded." : "No supported client was found in PATH. Install one yourself, then recheck. Browsing, creating and validating skills work without a client."
         }
         if (id === "skill") {
-            let count = (data.library || []).length
-            return !host.canWrite ? "Finish step 2 first." + ((data.skills || []).length ? " You can already browse skills." : "") : count ? count + (count === 1 ? " skill" : " skills") + " in the catalog." : "Add a skill you already have, or create one. Original files stay in place."
+            let count = host.linkableLibrary.length
+            let copies = legacyCount ? " Legacy copies are not counted, because they cannot be linked." : ""
+            return !host.canWrite ? "Finish step 2 first." + ((data.skills || []).length ? " You can already browse skills." : "") : count ? count + (count === 1 ? " skill" : " skills") + " in the catalog." + copies : "Add a skill you already have, or create one. Original files stay in place." + copies
         }
-        return !host.canWrite ? "Finish step 2 first." : host.rescanFailed ? "Recheck to confirm the links." : host.brokenLinks > 0 ? (host.setupSteps[4].done ? "A catalog skill is assigned to a client, but " : "No assignment works yet: ") + host.brokenLinks + (host.brokenLinks === 1 ? " link needs" : " links need") + " attention. Open the client below to review." : host.setupSteps[4].done ? "At least one catalog skill is assigned to a client." : (data.library || []).length ? "Select a catalog skill in Library, then link it to your clients." : "Add a skill to the catalog first."
+        return !host.canWrite ? "Finish step 2 first." : host.rescanFailed ? "Recheck to confirm the links." : host.brokenLinks > 0 ? (host.setupSteps[4].done ? "A catalog skill is assigned to a client, but " : "No assignment works yet: ") + host.brokenLinks + (host.brokenLinks === 1 ? " link needs" : " links need") + " attention. Open the client below to review." : host.setupSteps[4].done ? "At least one catalog skill is assigned to a client." : linkable ? "Select a catalog skill in Library, then link it to your clients." : "Add a skill to the catalog first."
     }
     function stepActions(id) {
         let data = host.inventoryData
@@ -63,11 +68,20 @@ ColumnLayout {
         }
         if (id === "clients") return host.setupSteps[2].done ? [] : [{id: "recheck", text: "Recheck"}]
         if (id === "skill") {
-            let choices = (data.skills || []).length ? [{id: "browse", text: "Choose a skill"}] : []
+            let choices = originals.length ? [{id: "browse", text: "Choose a skill"}] : []
             if (!host.canWrite) return choices
-            return (data.library || []).length ? [] : choices.concat([{id: "create", text: "New skill"}, {id: "import", text: "Link from path…"}])
+            return linkable ? [] : choices.concat([{id: "create", text: "New skill"}, {id: "import", text: "Link from path…"}])
         }
-        return host.canWrite && (data.library || []).length && !host.setupSteps[4].done ? [{id: "library", text: "Open Library"}] : []
+        return host.canWrite && (data.library || []).length && !host.setupSteps[4].done ? [{id: "library", text: linkable ? "Open Library" : "Review legacy copies"}] : []
+    }
+    function addOriginal(item, next) {
+        if (originals.length === 0) { host.openShare(true, "attach", item); return }
+        host.visit(0)
+        host.message = next + legacyWarning()
+    }
+    function legacyWarning() {
+        let paths = legacyPaths.slice(0, 2).map(host.displayPath)
+        return paths.length ? " Do not use these legacy copies as originals: " + paths.join(", ") + (legacyPaths.length > 2 ? " and " + (legacyPaths.length - 2) + " more" : "") + "." : ""
     }
     function run(action, item) {
         returnItem = item
@@ -76,27 +90,29 @@ ColumnLayout {
         else if (action === "recovery") host.visit(4)
         else if (action === "catalog") host.previewCatalog(item)
         else if (action === "recheck") host.refresh()
-        else if (action === "browse") host.visit(0)
+        else if (action === "browse" && !host.canWrite) host.visit(0)
+        else if (action === "browse") addOriginal(item, "Select an original skill, then add it to the catalog or link it.")
         else if (action === "create") host.visit(2)
         else if (action === "import") host.openShare(true, "attach", item)
         else if (action === "profile") host.beginRuntime(false, item)
         else if (action === "library" || action === "link") {
-            let empty = (host.inventoryData.library || []).length === 0
-            host.visit(empty ? 0 : 1)
-            host.message = empty ? "Select a skill, then add it to the catalog or link it." : "Select a skill, then choose Link to environments."
+            if (action === "link" && !linkable) { addOriginal(item, "Select an original skill, then add it to the catalog or link it."); return }
+            host.visit(1)
+            host.message = !linkable ? "Select a legacy copy, then open Details, or choose Legacy cleanup to preview its removal." : "Select a skill, then choose Link to environments." + (legacyCount ? " Legacy copies cannot be linked." : "")
         } else if (action === "repair") {
             host.visit(1)
             host.message = "Select the affected skill. For links, use Recheck links. For legacy copies, open Details."
         } else if (action === "native") {
-            let empty = (host.inventoryData.library || []).length === 0
-            host.visit(empty ? 0 : 1)
-            host.message = empty ? "Native on/off works on catalog skills. Select a skill and add it to the catalog first." : "Select a skill, then choose Native activation and preview. Inspect the client version there only if the preview asks for it."
+            if (!linkable) { addOriginal(item, "Native on/off works on catalog skills. Select an original skill and add it to the catalog first."); return }
+            host.visit(1)
+            host.message = "Select a skill, then choose Native activation and preview. Inspect the client version there only if the preview asks for it." + (legacyCount ? " Legacy copies are not supported." : "")
         }
     }
     function clientName(client) {
         return client.label.toLowerCase() === client.id ? client.label : client.label + "  ·  " + client.id
     }
     function actionLabel(action) {
+        if (!linkable && (action === "link" || action === "native")) return "Add an original…"
         return ({library: "Open Library", link: "Link a skill", repair: "Review links", native: "Review in Library", profile: "Inspect profile…"})[action] || ""
     }
     function leave() {

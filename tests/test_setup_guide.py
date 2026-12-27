@@ -118,6 +118,34 @@ class GuideTests(GuideSandbox):
         client, _ = self.features(self.inventory(library=[good]), "codex")
         self.assertEqual((client["group"], client["links"]), ("missing", {"usable": 0, "broken": 0}))
 
+    def test_legacy_copies_do_not_count_as_linked_originals(self):
+        self.client("codex")
+        copy = self.row(mode="copy", bindings=[{"environment_id": "codex", "exposure": "legacy-copy"}])
+        client, features = self.features(self.inventory(library=[copy]), "codex")
+        self.assertEqual(client["links"], {"usable": 0, "broken": 0})
+        self.assertEqual((features["Links"]["state"], features["Links"]["action"]), ("available", "link"))
+        self.assertIn("1 legacy copy remains", features["Links"]["detail"])
+        original = self.row("lint", mode="link", bindings=[{"environment_id": "codex", "exposure": "managed"}], linked_targets=["codex"])
+        client, features = self.features(self.inventory(library=[copy, original]), "codex")
+        self.assertEqual((client["links"], features["Links"]["state"]), ({"usable": 1, "broken": 0}, "configured"))
+        self.assertTrue(features["Links"]["detail"].startswith("1 catalog skill is assigned"))
+        self.assertIn("1 legacy copy remains", features["Links"]["detail"])
+        copy["assignment_issues"] = {"codex": "Modified"}
+        client, features = self.features(self.inventory(library=[copy]), "codex")
+        self.assertEqual((client["links"], features["Links"]["action"]), ({"usable": 0, "broken": 1}, "repair"))
+
+    def test_discovered_legacy_copies_are_named_apart_from_originals(self):
+        managed, alias, original = self.home / "managed/review", self.home / "alias", self.home / "originals/review"
+        for path in (managed, original):
+            path.mkdir(parents=True)
+        alias.symlink_to(managed.parent)
+        paths = [str(path / "SKILL.md") for path in (managed, alias / "review", original)]
+        inventory = self.inventory(skills=[{"path": path} for path in paths], deployments=[{"kind": "legacy-copy", "path": str(managed)}])
+        self.assertEqual(setup_guide.describe(inventory)["legacyCopies"], paths[:2])
+        managed.rmdir()
+        managed.symlink_to(original)
+        self.assertEqual(setup_guide.describe(inventory)["legacyCopies"], [])
+
     def test_originals_count_beside_a_broken_sibling_link(self):
         self.client("codex")
         origin = {"environment_id": "codex", "exposure": "origin"}
