@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from omarchy_skills import desktop_entry as entry
+from omarchy_skills import desktop, desktop_entry as entry
 
 ROOT = Path(__file__).resolve().parent.parent
 HAS_QT = importlib.util.find_spec("PySide6") is not None
@@ -41,6 +41,28 @@ class EntryTests(unittest.TestCase):
 
     def register(self, **options):
         return entry.register(environ=self.environ, home=self.home, **options)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux host portal")
+    def test_qt_registration_waits_for_a_launcher_without_changing_the_environment(self):
+        key = "QT_NO_XDG_DESKTOP_PORTAL"
+
+        def construct(argv):
+            return os.environ.get(key)
+
+        with patch.dict(os.environ, self.environ):
+            os.environ.pop(key, None)
+            self.assertEqual(desktop._create_application(construct), "1")
+            self.assertNotIn(key, os.environ)
+            self.assertFalse(self.path.exists())
+            os.environ[key] = "0"
+            self.assertEqual(desktop._create_application(construct), "0")
+            self.assertEqual(os.environ.pop(key), "0")
+            self.assertEqual(self.register().status, "created")
+            self.assertIsNone(desktop._create_application(construct))
+            system = self.system / "applications" / entry.FILENAME
+            system.parent.mkdir(parents=True)
+            self.path.rename(system)
+            self.assertIsNone(desktop._create_application(construct))
 
     def test_generated_identity_matches_the_packaged_entry(self):
         packaged = parse((ROOT / "packaging" / entry.FILENAME).read_text())

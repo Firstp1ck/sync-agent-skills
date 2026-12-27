@@ -21,7 +21,7 @@ BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration
 <busconfig><type>session</type><listen>unix:dir={}</listen><policy context="default">
 <allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"""
 if HAS_QT:
-    from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
+    from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
     from PySide6.QtDBus import QDBusConnection
     from PySide6.QtTest import QTest
     from omarchy_skills.desktop_appearance import Appearance
@@ -64,6 +64,23 @@ class ToolkitTests(unittest.TestCase):
         self.assertTrue(appearance.light)
         hints.change(Qt.ColorScheme.Dark)
         self.assertFalse(appearance.light)
+
+    def test_settings_read_runs_after_queued_host_registration(self):
+        from unittest.mock import Mock
+
+        calls = []
+        bus = Mock()
+        bus.isConnected.return_value = True
+
+        class RecordingAppearance(Appearance):
+            def _read(self, method, fallback=None):
+                calls.append(method)
+
+        QTimer.singleShot(0, lambda: calls.append("Register"))
+        appearance = RecordingAppearance(Hints(Qt.ColorScheme.Light), bus=bus)
+        self.assertTrue(appearance.light)
+        self.assertTrue(wait(lambda: len(calls) == 2))
+        self.assertEqual(calls, ["Register", "ReadOne"])
 
 
 @unittest.skipUnless(HAS_QT and os.environ.get(PRIVATE), "runs inside PrivateBusTests")

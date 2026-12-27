@@ -5,7 +5,7 @@ plugin, so one app could start light from a menu and dark from a terminal.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Property, Qt, QTimer, Signal, Slot
 
 try:
     from PySide6.QtCore import SLOT
@@ -37,7 +37,9 @@ class Appearance(QObject):
                 self._bus = bus
                 bus.connect(SERVICE, PATH, INTERFACE, "SettingChanged", self, SLOT("portalChanged(QString,QString,QDBusVariant)"))
                 # Read is deprecated but every portal version has it; ReadOne needs version 2.
-                self._read("ReadOne", fallback="Read")
+                # Qt queues host registration during startup. An earlier settings
+                # call would bind this connection to an anonymous app ID.
+                QTimer.singleShot(0, self, lambda: self._read("ReadOne", fallback="Read"))
 
     @Property(bool, notify=lightChanged)
     def light(self):

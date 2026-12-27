@@ -1,12 +1,34 @@
 """Optional Qt desktop host. The application exposes no management commands."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
+
+from . import desktop_entry
 
 
 def qml_directory() -> Path:
     return Path(__file__).resolve().parent / "qml"
+
+
+def _create_application(application):
+    argv = [sys.argv[0]]
+    key = "QT_NO_XDG_DESKTOP_PORTAL"
+    if sys.platform != "linux" or key in os.environ:
+        return application(argv)
+
+    # The host portal rejects IDs without a desktop file. A source checkout
+    # creates its launcher only after the first successful scan.
+    user, system = desktop_entry.application_dirs()
+    if any(os.path.isfile(folder / desktop_entry.FILENAME) for folder in (user, *system)):
+        return application(argv)
+
+    os.environ[key] = "1"
+    try:
+        return application(argv)
+    finally:
+        del os.environ[key]
 
 
 def main() -> int:
@@ -26,7 +48,7 @@ def main() -> int:
             print("SyncAgentSkills requires the optional GUI dependency PySide6 (Arch: pyside6 and qt6-declarative).", file=sys.stderr)
             return 1
         raise
-    app = QGuiApplication([sys.argv[0]])
+    app = _create_application(QGuiApplication)
     app.setApplicationName("sync-agent-skills")
     app.setApplicationDisplayName("SyncAgentSkills")
     app.setOrganizationName("Firstpick")
