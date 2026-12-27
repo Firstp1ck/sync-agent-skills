@@ -290,6 +290,7 @@ class CatalogPlan(Plan):
             compatibility = set(value["compatibilityWarnings"])
             value["warnings"] = [note for note in value["warnings"] if note not in compatibility]
             value["catalogSources"] = self.catalog_sources
+            value["catalogNotices"] = [note for note in value["warnings"] if note != COMPATIBILITY_NOTICE]
         if self.registry is not None:
             value.update(environmentSnapshot=self.registry.as_dict(), environmentFingerprint=self.registry.fingerprint)
         value.update(runtimeVerification="not verified", activation="unchanged")
@@ -347,7 +348,7 @@ def _selection(data, source_ids):
 def _inspect(plan, record):
     if record["kind"] == "legacy-copy":
         raise SkillError("Legacy copies require explicit cleanup; no automatic conversion")
-    source = inspect_source(Path(record["path"]))
+    source = inspect_source(Path(record["path"]), review_home=plan.ctx.home)
     canonical = str(source.directory if source.kind == "directory" else source.file.resolve(strict=True))
     if source.name != record["name"] or source.kind != record["kind"] or canonical != record["canonical"]:
         raise SkillError("Source identity changed; retire it explicitly and select the new original")
@@ -356,6 +357,25 @@ def _inspect(plan, record):
     manager._warnings(plan, source)
     record["hash"] = source.fingerprint
     return source
+
+
+def _catalog_source(source, added):
+    notes = [note for note in source.warnings if note != COMPATIBILITY_NOTICE]
+    row = {"name": source.name, "path": str(source.file), "added": added, "notes": notes}
+    if source.checks:
+        groups = {}
+        expanded = {}
+        for check in source.checks:
+            group = groups.setdefault(check.label, {"label": check.label, "items": [], "attention": check.attention})
+            group["items"].append(check.value)
+            for label, value in check.rows.items():
+                group = expanded.setdefault(label, {"label": label, "items": [], "attention": check.attention})
+                group["items"].append(value)
+        row["overview"] = sorted(groups.values(), key=lambda group: not group["attention"])
+        row["details"] = list(expanded.values())
+        details = {check.detail for check in source.checks}
+        row["otherNotes"] = [note for note in notes if note not in details]
+    return row
 
 
 def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
@@ -398,15 +418,14 @@ def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
             registered.append(source_id)
             if environment_ids is None:
                 # Group by the resolved source, since different originals can share a name.
-                plan.catalog_sources.append({"name": source.name, "path": str(source.file), "added": added,
-                                             "notes": [note for note in source.warnings if note != COMPATIBILITY_NOTICE]})
+                plan.catalog_sources.append(_catalog_source(source, added))
             for environment_id in dict.fromkeys(environment_ids or []):
                 _attach_one(plan, data, source_id, record, source, environment_id)
     _finish(plan, data)
     if environment_ids is not None:
         plan.warnings.append("Registration retains originals without deploying or executing them. Future linked edits remain live.")
     elif plan.changes:
-        plan.warnings.insert(0, "Saves source paths in your Library. No skills are copied, linked or run. Existing links stay live.")
+        plan.warnings.insert(0, "Saves paths only. No skills are copied, linked or run.")
     return plan
 
 

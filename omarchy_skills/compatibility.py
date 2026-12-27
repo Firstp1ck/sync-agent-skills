@@ -1,0 +1,167 @@
+"""Read-only compatibility notes for skill reviews. See TECHNICAL.md for client docs."""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from .common import clean, node_bytes
+
+_MAX_REFERENCES = 16
+_MAX_POLICY_BYTES = 64 * 1024
+_MAX_LABEL = 240
+_HOME = r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+)/"
+_REFERENCE = re.compile(
+    rf"(?P<quoted>(?P<quote>[`'\"]){_HOME}[^`'\"\n]{{0,1024}}(?P=quote))"
+    rf"|(?P<path>{_HOME}[^\s`'\"),;]+)"
+    r"|(?P<env>\$\{?(?:CLAUDE|PI|CODEX)_\w+\}?)"
+    r"|\b(?P<tool>(?:hyprwiki|archwiki|repo_explorer)_\w+|questionnaire)\b"
+    r"|\b(?P<pi>pi)(?=\s+install\b)"
+    r"|`(?P<command>git|wc|node|npm|npx|bun|python3?|uv|pip3?|curl|jq|rg|gh|docker)(?=[ \t]+[-a-z])"
+)
+
+
+@dataclass(frozen=True)
+class Check:
+    label: str
+    value: str
+    rows: dict[str, str]
+    attention: bool = False
+
+    @property
+    def detail(self) -> str:
+        return "\n".join(f"{label} · {value}" for label, value in self.rows.items())
+
+
+def manual_note(data: dict) -> Check:
+    meta = data.get("metadata")
+    override = meta.get("opencode/autoinvoke") if isinstance(meta, dict) else None
+    has_override = override not in (None, "false")
+    rows = {
+        "Skill setting": "disable-model-invocation: true (manual use)",
+        "Manual only": "Claude Code, Cursor, Pi, Antigravity plugins",
+        "Hidden from list": "OMP" if has_override else "OMP, OpenCode V2",
+        "Unconfirmed": "Gemini CLI, standalone Antigravity skills",
+    }
+    if has_override:
+        rows["OpenCode V2"] = ("Automatic selection allowed by opencode/autoinvoke: true"
+                               if override == "true" else "Check opencode/autoinvoke in metadata")
+        return Check("Invocation", "Manual use requested · Check OpenCode override", rows, True)
+    return Check("Manual use", "Requested by skill", rows)
+
+
+def _field(mapping, key):
+    if not isinstance(mapping, yaml.MappingNode):
+        raise ValueError
+    matches = [value for name, value in mapping.value if name.value == key]
+    if len(matches) > 1:
+        raise ValueError
+    return matches[0] if matches else None
+
+
+def codex_note(tree: dict) -> Check:
+    # Inspect only captured bytes. A linked agents folder or policy stays opaque.
+    missing = Check("Codex", "Manual policy missing",
+                    {"Codex": "No manual-only setting found. Set policy.allow_implicit_invocation to false in agents/openai.yaml."}, True)
+    unknown = Check("Codex", "Policy unverified",
+                    {"Codex": "Unverified. Check policy.allow_implicit_invocation in agents/openai.yaml."}, True)
+    agents = tree["entries"].get("agents")
+    if agents is None:
+        return missing
+    if agents["kind"] != "dir":
+        return unknown
+    file = agents["entries"].get("openai.yaml")
+    if file is None:
+        return missing
+    if file["kind"] != "file" or len(file["data"]) > 4 * ((_MAX_POLICY_BYTES + 2) // 3):
+        return unknown
+    try:
+        raw = node_bytes(file)
+        if len(raw) > _MAX_POLICY_BYTES:
+            return unknown
+        loader = yaml.SafeLoader(raw.decode("utf-8"))
+        try:
+            policy = _field(loader.get_single_node(), "policy")
+            flag = _field(policy, "allow_implicit_invocation") if policy is not None else None
+        finally:
+            loader.dispose()
+    except (ValueError, yaml.YAMLError, RecursionError):
+        return unknown
+    if flag is None:
+        return missing
+    if flag.tag == "tag:yaml.org,2002:bool" and flag.value == "false":
+        return Check("Manual use", "Set in Codex", {"Codex": "Manual only in agents/openai.yaml (allow_implicit_invocation: false)."})
+    if flag.tag == "tag:yaml.org,2002:bool" and flag.value == "true":
+        return Check("Codex", "Automatic selection allowed",
+                     {"Codex": "Automatic selection allowed in agents/openai.yaml (allow_implicit_invocation: true)."}, True)
+    return unknown
+
+
+def _path_note(label: str, home: Path) -> Check:
+    unchecked = Check("Unchecked", label, {"Unchecked": label}, True)
+    inaccessible = Check("Inaccessible", label, {"Inaccessible here": label}, True)
+    path = Path(label) if label.startswith("/") else home / label.split("/", 1)[1]
+    if not path.is_relative_to(home) or ".." in path.parts or any(c in str(path) for c in "*?$[]{}<>|"):
+        return unchecked
+    try:
+        if not path.resolve().is_relative_to(home):
+            return unchecked
+        mode = path.stat().st_mode
+        folder = stat.S_ISDIR(mode)
+        if label.endswith("/") and not folder:
+            return Check("Wrong type", label, {"Expected a folder": label}, True)
+        if not folder and not stat.S_ISREG(mode):
+            return unchecked
+        if not os.access(path, os.R_OK | (os.X_OK if folder else 0)):
+            return inaccessible
+        return Check("Available", path.name + ("/" if folder else ""),
+                     {"Available here": ("Folder " if folder else "File ") + label})
+    except (FileNotFoundError, NotADirectoryError):
+        return Check("Missing", label, {"Missing here": label}, True)
+    except PermissionError:
+        return inaccessible
+    except (OSError, ValueError, RuntimeError):
+        return unchecked
+
+
+def reference_notes(text: str, home: Path | None) -> list[Check]:
+    """Check references only for selected sources. Never run commands or show variable values."""
+    notes = []
+    seen = set()
+    for match in _REFERENCE.finditer(text):
+        kind = match.lastgroup
+        label = match.group(kind)
+        if kind == "quoted":
+            label = label[1:-1]
+        elif kind == "path":
+            label = label.removesuffix(":")
+            if not label.endswith(".."):
+                label = label.removesuffix(".")
+        if label in seen:
+            continue
+        if len(seen) == _MAX_REFERENCES:
+            more = f"See SKILL.md for more references beyond the first {_MAX_REFERENCES}."
+            notes.append(Check("Unchecked", "Additional references", {"Unchecked": more}, True))
+            break
+        seen.add(label)
+        if len(label) > _MAX_LABEL or clean(label) != label:
+            label = clean(label[:_MAX_LABEL]) + "…"
+            notes.append(Check("Unchecked", label, {"Unchecked": label}, True))
+        elif kind == "tool":
+            notes.append(Check("Unverified", label, {"Client tool unverified": label}, True))
+        elif home is None:
+            notes.append(Check("Unchecked", label, {"Unchecked": label}, True))
+        elif kind == "env":
+            status = "Set" if label.strip("${}") in os.environ else "Unset"
+            notes.append(Check(status, label, {status + " here": label}, status == "Unset"))
+        elif kind in ("pi", "command"):
+            status = "Available" if shutil.which(label) else "Missing"
+            notes.append(Check(status, label, {status + " on PATH": label}, status == "Missing"))
+        else:
+            notes.append(_path_note(label, home))
+    return notes

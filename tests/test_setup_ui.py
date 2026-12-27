@@ -164,6 +164,36 @@ class SetupTests(unittest.TestCase):
         item = self.window.activeFocusItem()
         return item.objectName() if item else ""
 
+    def test_single_catalog_source_shows_checks_without_filters_and_expands_in_place(self):
+        backend = Backend(self.inventory(2))
+        content = self.open(backend)
+        self.window.resize(700, 560)
+        source = {"name": "demo", "path": "/skills/demo/SKILL.md", "added": True,
+                  "notes": ["Available here · File ~/docs/guide.md", "Missing here · ~/missing"],
+                  "overview": [{"label": "Missing", "items": ["~/missing"], "attention": True},
+                               {"label": "Available", "items": ["guide.md", "git"], "attention": False}],
+                  "details": [{"label": "Available here", "items": ["File ~/docs/guide.md"], "attention": False},
+                              {"label": "Missing here", "items": ["~/missing"], "attention": True}],
+                  "otherNotes": []}
+        preview = {"catalogSources": [source], "title": "Register original sources", "warnings": [],
+                   "changes": [{"path": "/state.json", "action": "update", "reason": "metadata"}]}
+        content.setProperty("previewOperation", "register")
+        backend.completed.emit({"preview": preview, "token": "single"})
+        QTest.qWait(60)
+        self.assertIsNone(self.item("catalogSearch"))
+        self.assertIsNone(self.item("catalogCounts"))
+        self.assertIsNone(self.item("catalogNote"))
+        self.assertIn("guide.md", self.text("catalogCheck-Available"))
+        self.assertIn("git", self.text("catalogCheck-Available"))
+        self.assertEqual(self.text("catalogCheck-Missing"), "~/missing")
+        self.press("catalogDetails")
+        self.assertIn("~/docs/guide.md", self.text("catalogCheck-Available here"))
+        self.press("catalogDetails")
+        self.assertIsNone(self.item("catalogCheck-Available here"))
+        self.assertEqual([r["action"] for r in backend.requests], ["list"])
+        self.press("applyChanges")
+        self.assertEqual(backend.requests[-1]["token"], "single")
+
     def test_catalog_review_filters_only_the_display_and_resets_on_reopen(self):
         backend = Backend(self.inventory(2))
         content = self.open(backend)

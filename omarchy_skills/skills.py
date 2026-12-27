@@ -10,6 +10,7 @@ import yaml
 
 from . import jsonc
 from .codex_plugins import plugin_skill_roots
+from .compatibility import Check, codex_note, manual_note, reference_notes
 from .common import Context, MAX_BYTES, MAX_DEPTH, MAX_FILES, SkillError, digest, file_node, read_bytes, snapshot, symlink_node
 
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
@@ -73,6 +74,15 @@ def metadata(text: str) -> tuple[dict, str]:
 
 
 def validate(path: Path) -> dict:
+    info, _, text = _validate(path)
+    if not info["errors"]:
+        info["warnings"].extend(item.detail for item in reference_notes(text, None))
+    return info
+
+
+def _validate(path: Path) -> tuple[dict, Check | None, str]:
+    text = ""
+    manual = None
     file = path / "SKILL.md" if path.is_dir() else path
     result = {"path": str(file), "name": file.parent.name, "description": "", "errors": [], "warnings": []}
     try:
@@ -93,15 +103,16 @@ def validate(path: Path) -> dict:
         if not body.strip():
             result["warnings"].append("The skill has no instructions below its frontmatter")
         portable = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
+        manual = manual_note(data) if data.get("disable-model-invocation") == "true" else None
+        if manual:
+            portable.add("disable-model-invocation")
         extras = sorted(set(data) - portable)
         if extras:
             result["warnings"].append("Other tools may ignore " + ", ".join(extras) + ".")
-        if data.get("disable-model-invocation") == "true":
-            result["warnings"].append("The author requests manual use. Sharing preserves that preference.")
+        if manual:
+            result["warnings"].append(manual.detail)
         if data.get("compatibility"):
             result["warnings"].append("Declared compatibility: " + str(data["compatibility"])[:1000])
-        if re.search(r"(?:~|/home/[^/\s]+)/|\$\{?(?:CLAUDE|PI|CODEX)_|\b(?:hyprwiki_|archwiki_|repo_explorer_|questionnaire\b|pi install)", text):
-            result["warnings"].append("Check local paths and tool-specific commands before using this skill elsewhere.")
         if re.search(r"^!`|context:\s*fork|allowed-tools:", text, re.M):
             result["warnings"].append("Execution, subagent or permission semantics differ between tools")
         for parent in list(file.parent.resolve().parents)[:5] + [file.parent.resolve()]:
@@ -110,7 +121,7 @@ def validate(path: Path) -> dict:
                 break
     except (SkillError, OSError, UnicodeError, RecursionError) as exc:
         result["errors"].append(str(exc))
-    return result
+    return result, manual, text
 
 
 @dataclass
@@ -123,6 +134,7 @@ class SkillSource:
     tree: dict
     warnings: list[str]
     entry_hash: str
+    checks: list[Check] = field(default_factory=list)
 
     @property
     def fingerprint(self) -> str:
@@ -136,12 +148,12 @@ class SkillSource:
         return {"kind": "dir", "mode": 0o700, "entries": entries}
 
 
-def inspect_source(path: Path, tools: list[str] | None = None) -> SkillSource:
+def inspect_source(path: Path, tools: list[str] | None = None, *, review_home: Path | None = None) -> SkillSource:
     path = path.absolute()
     file = path / "SKILL.md" if path.is_dir() else path
     # Resolve the containing directory, not the contents of a SKILL.md link.
     file = file.parent.resolve(strict=True) / file.name
-    info = validate(file)
+    info, manual, _ = _validate(file)
     if info["errors"]:
         raise SkillError("; ".join(info["errors"]))
     kind = "directory" if file.name == "SKILL.md" else "standalone"
@@ -158,12 +170,20 @@ def inspect_source(path: Path, tools: list[str] | None = None) -> SkillSource:
     tree = snapshot(file.parent, links=True, exclude=excluded)
     if tree is None or tree["kind"] != "dir":
         raise SkillError("Skill directory disappeared")
+    checks = []
+    if manual:
+        codex = codex_note(tree)
+        checks.extend([manual, codex])
+        info["warnings"].append(codex.detail)
     def has_links(node):
         return node["kind"] == "symlink" or (node["kind"] == "dir" and any(has_links(n) for n in node["entries"].values()))
     if has_links(tree):
         info["warnings"].append("Resource symlinks are preserved, not followed during tree validation. External, missing or cyclic targets may not work in another harness.")
     entry = read_bytes(file.resolve(strict=True), 1024 * 1024)
     text = entry.decode("utf-8")
+    references = reference_notes(text, review_home)
+    checks.extend(references)
+    info["warnings"].extend(item.detail for item in references)
     selected = tools or []
     other_tools = [tool for tool in selected if tool != "pi"]
     if other_tools and re.search(r"\b(?:archwiki_\w+|hyprwiki_\w+|repo_explorer_explore|questionnaire)\b", text):
@@ -173,7 +193,7 @@ def inspect_source(path: Path, tools: list[str] | None = None) -> SkillSource:
     if any(tool != "codex" for tool in selected) and re.search(r"\bimage_gen\b|\$CODEX_HOME", text):
         info["warnings"].append("Codex-specific tools or paths appear in this skill; other harnesses may require an explicitly configured equivalent.")
     info["warnings"].append(COMPATIBILITY_NOTICE)
-    return SkillSource(info["name"], info["description"], file, file.parent, kind, tree, info["warnings"], digest(file_node(entry)))
+    return SkillSource(info["name"], info["description"], file, file.parent, kind, tree, info["warnings"], digest(file_node(entry)), checks)
 
 
 def skill_snapshot(path: Path, alias: str | None = None) -> tuple[str, dict, list[str]]:

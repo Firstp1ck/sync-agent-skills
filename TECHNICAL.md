@@ -98,6 +98,24 @@ Validation checks metadata and a bounded source tree without executing skill cod
 
 Limits per inspected tree: 32 MiB of regular-file data, 10,000 entries, and 32 levels. Frontmatter is limited to 64 KiB and the main Markdown file to 1 MiB. Aggregate batches can still consume substantial memory and I/O.
 
+### Reading skill compatibility notes
+
+**Validate** and the catalog and linking previews show references found in the selected skill. A reference can be optional or part of an example. The app checks up to 16 distinct references per skill and keeps successful checks visible. In the catalog preview, open **Details** for full paths and client settings. For batches, search also covers collapsed details.
+
+- **Available here** means the app can read the file or read and enter the folder. Checks cover literal home paths such as `~/docs/guide.md` and `$HOME/docs/`. Dynamic paths and targets outside your home stay unchecked.
+- **Available on PATH** means the app found the command without running it. It recognizes `pi install` and common inline commands such as `git diff`. Client tools like `archwiki_search` need a separate check inside the client.
+- **Set here** reports whether a named Pi, Claude or Codex variable exists in the app environment. Its value stays private. A client can have different permissions, variables and commands.
+
+For `disable-model-invocation: true`, the notes describe documented behavior. They do not test the installed client or change its settings.
+
+| Client | What to expect |
+| --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/skills), [Cursor](https://cursor.com/docs/context/skills), [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md) | The client skips automatic selection. |
+| [OMP](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/capability/skill.ts), [OpenCode V2](https://opencode.ai/docs/skills/) | The skill is hidden from the model’s list. OpenCode gives `metadata.opencode/autoinvoke` precedence. |
+| [Codex](https://developers.openai.com/codex/skills/) | The app checks the skill’s `agents/openai.yaml` for `policy.allow_implicit_invocation: false`. Linked, oversized or ambiguous policy files stay unverified. |
+| [Antigravity plugins](https://antigravity.google/docs/build-plugins/) | The flag disables automatic selection for plugin skills. |
+| [Standalone Antigravity skills](https://antigravity.google/docs/skills), [Gemini CLI](https://geminicli.com/docs/cli/skills/) | The skill guides do not confirm support for this flag. |
+
 ## Codex plugin discovery
 
 The app reads `config.toml` under the effective CODEX_HOME and `.codex/config.toml` in the selected project's ancestor scope. It resolves explicitly enabled plugins from configured local marketplaces using `.agents/plugins/marketplace.json`, with `.claude-plugin/marketplace.json` as a legacy fallback, then reads each plugin's `.codex-plugin/plugin.json` or compatible legacy manifest and declared skill paths.

@@ -27,7 +27,7 @@ ColumnLayout {
         visible: view.catalogOnly
         host: view.host
         preview: view.catalogOnly ? view.host.preview : null
-        notices: view.catalogOnly ? view.notices : []
+        notices: view.catalogOnly && view.host.preview ? (view.host.preview.catalogNotices || view.notices) : []
     }
     RowLayout {
         visible: !view.catalogOnly
@@ -162,8 +162,8 @@ ColumnLayout {
                 color: view.host.secondaryText
                 font.pixelSize: view.theme.font.bodySmall
                 text: !view.catalogOnly ? "" : !view.changeCount ? "Nothing to update. Cancel to go back."
-                    : (view.host.preview.catalogSources.length === 1 ? "Applies to 1 source." : "Applies to all " + view.host.preview.catalogSources.length + " sources, even when filtered.")
-                        + " Expires in 5 minutes."
+                    : view.host.preview.catalogSources.length === 1 ? "Expires in 5 minutes."
+                    : "Applies to all " + view.host.preview.catalogSources.length + " sources, even when filtered. Expires in 5 minutes."
             }
             ActionButton { id: footerCancel; theme: view.theme; text: view.activation || view.host.runtimePreview ? "Back to choices" : "Cancel"; enabled: !view.host.busy; onClicked: view.host.returnFromPreview() }
             ActionButton {

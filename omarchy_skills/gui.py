@@ -189,7 +189,7 @@ class Bridge:
             info = validate(path)
             if not info["errors"]:
                 try:
-                    source = inspect_source(path)
+                    source = inspect_source(path, review_home=ctx.home)
                     info["warnings"] = source.warnings
                 except (SkillError, OSError, ValueError) as exc:
                     info["errors"].append(clean(exc))

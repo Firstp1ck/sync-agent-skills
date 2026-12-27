@@ -219,7 +219,7 @@ def share(ctx: Context, sources: list[Path], tools: list[str], alias: str | None
     plan, data = new_plan(ctx, "Link unchanged skills")
     seen = {}
     for path in sources:
-        source = inspect_source(_source_path(ctx, path, data), tools)
+        source = inspect_source(_source_path(ctx, path, data), tools, review_home=ctx.home)
         if alias and alias != source.name:
             raise SkillError("Aliases are not supported: linking preserves original skill names and content")
         if source.name in seen:
@@ -266,7 +266,7 @@ def sync(ctx: Context, names: list[str], tools: list[str]) -> Plan:
     for name in _selected(data, names):
         record = data["skills"][name]
         _linked_record(record, name)
-        source = inspect_source(Path(record["source"]), tools)
+        source = inspect_source(Path(record["source"]), tools, review_home=ctx.home)
         if source.name != name or source.kind != record["source_kind"]:
             raise SkillError(f"Source identity changed for {name}; unlink the old entry and select the original source again")
         _guard_source(plan, source)
@@ -282,7 +282,7 @@ def update(ctx: Context, names: list[str]) -> Plan:
     for name in _selected(data, names):
         record = data["skills"][name]
         _linked_record(record, name)
-        source = inspect_source(Path(record["source"]), list(record["targets"]))
+        source = inspect_source(Path(record["source"]), list(record["targets"]), review_home=ctx.home)
         if source.name != name or source.kind != record["source_kind"]:
             raise SkillError(f"Source identity changed for {name}; unlink the old entry and select the original source again")
         _guard_source(plan, source)

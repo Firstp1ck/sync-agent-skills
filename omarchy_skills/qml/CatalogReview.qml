@@ -10,6 +10,7 @@ ColumnLayout {
     required property var notices
     readonly property var theme: host.theme
     readonly property var sources: preview ? preview.catalogSources : []
+    readonly property bool single: sources.length === 1
     readonly property int added: sources.filter(function(source) { return source.added }).length
     readonly property int annotated: sources.filter(function(source) { return source.notes.length > 0 }).length
     property bool notesOnly: false
@@ -60,6 +61,7 @@ ColumnLayout {
             Label {
                 theme: view.theme
                 objectName: "catalogCounts"
+                visible: !view.single
                 width: parent.width
                 text: view.added + (view.added === 1 ? " new source" : " new sources")
                     + "   ·   " + (view.sources.length - view.added) + " already in Library"
@@ -80,7 +82,8 @@ ColumnLayout {
                     theme: view.theme
                     width: parent.width
                     text: (modelData.action === "update" ? "Will update" : modelData.action) + "   " + view.host.displayPath(modelData.path)
-                    color: view.theme.accent
+                    color: view.host.secondaryText
+                    font.pixelSize: view.theme.font.bodySmall
                     wrapMode: Text.Wrap
                 }
             }
@@ -101,6 +104,7 @@ ColumnLayout {
     Rule { theme: view.theme; Layout.fillWidth: true }
 
     RowLayout {
+        visible: !view.single
         Layout.fillWidth: true
         spacing: view.theme.space(view.theme.unit)
         ActionButton {
@@ -156,6 +160,9 @@ ColumnLayout {
         delegate: Column {
             id: row
             required property var modelData
+            readonly property var overview: modelData.overview || []
+            property bool expanded: false
+            onModelDataChanged: expanded = false
             width: list.width - view.theme.space(12)
             spacing: view.theme.space(4)
             topPadding: view.theme.space(8)
@@ -165,6 +172,7 @@ ColumnLayout {
                     theme: view.theme
                     Layout.fillWidth: true
                     text: row.modelData.name
+                    font.pixelSize: view.single ? view.theme.heading : view.theme.font.body
                     font.bold: true
                     wrapMode: Text.Wrap
                     color: row.ListView.isCurrentItem && list.activeFocus ? view.theme.accent : view.theme.foreground
@@ -174,6 +182,14 @@ ColumnLayout {
                     text: row.modelData.added ? "New" : "In Library"
                     color: row.modelData.added ? view.theme.accent : view.host.secondaryText
                     font.pixelSize: view.theme.font.bodySmall
+                }
+                ActionButton {
+                    theme: view.theme
+                    objectName: "catalogDetails"
+                    visible: row.overview.length > 0
+                    text: row.expanded ? "Hide details" : "Details"
+                    Accessible.name: text + " · " + row.modelData.name
+                    onClicked: row.expanded = !row.expanded
                 }
             }
             Label {
@@ -186,7 +202,32 @@ ColumnLayout {
                 wrapMode: Text.Wrap
             }
             Repeater {
-                model: row.modelData.notes
+                model: row.expanded ? row.modelData.details : row.overview
+                delegate: RowLayout {
+                    id: group
+                    required property var modelData
+                    width: row.width
+                    spacing: view.theme.space(12)
+                    Label {
+                        theme: view.theme
+                        Layout.preferredWidth: view.theme.space(row.expanded ? 166 : 120)
+                        Layout.alignment: Qt.AlignTop
+                        topPadding: view.theme.space(6)
+                        text: group.modelData.label
+                        color: group.modelData.attention ? view.theme.warning : view.host.secondaryText
+                    }
+                    Label {
+                        theme: view.theme
+                        objectName: "catalogCheck-" + group.modelData.label
+                        Layout.fillWidth: true
+                        topPadding: view.theme.space(6)
+                        text: group.modelData.items.join(row.expanded ? "\n" : "  ·  ")
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+            Repeater {
+                model: row.modelData.otherNotes || row.modelData.notes
                 delegate: RowLayout {
                     id: note
                     required property string modelData
@@ -195,6 +236,7 @@ ColumnLayout {
                     Label { theme: view.theme; Layout.alignment: Qt.AlignTop; text: "•"; color: view.theme.warning }
                     Label {
                         theme: view.theme
+                        objectName: "catalogNote"
                         Layout.fillWidth: true
                         text: note.modelData
                         wrapMode: Text.Wrap
@@ -202,7 +244,7 @@ ColumnLayout {
                 }
             }
             Item { width: 1; height: view.theme.space(3) }
-            Rule { theme: view.theme; width: row.width }
+            Rule { theme: view.theme; width: row.width; visible: !view.single }
         }
     }
 }
