@@ -17,7 +17,7 @@ ColumnLayout {
     onVisibleChanged: if (visible) Qt.callLater(function() { if (view.visible) cancelButton.forceActiveFocus() })
     RowLayout {
         Layout.fillWidth: true
-        Label { theme: view.theme; Layout.fillWidth: true; text: view.host.previewOperation === "recover" ? "Review strict recovery" : view.host.previewOperation === "reconcile" && view.host.preview && view.host.preview.resuming ? "Resume reconciliation" : view.host.preview ? view.host.preview.title : "Review changes"; font.pixelSize: view.theme.space(24); font.bold: true }
+        Label { theme: view.theme; Layout.fillWidth: true; text: view.host.previewOperation === "recover" ? "Review strict recovery" : view.host.previewOperation === "reconcile" && view.host.preview && view.host.preview.resuming ? "Resume reconciliation" : view.host.preview ? view.host.preview.title : "Review changes"; color: view.theme.accent; font.pixelSize: view.theme.heading; font.bold: true }
         ActionButton { id: cancelButton; theme: view.theme; text: view.activation || view.host.runtimePreview ? "Back to choices" : "Cancel"; enabled: !view.host.busy; onClicked: view.host.returnFromPreview() }
     }
     Label { theme: view.theme;

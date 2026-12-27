@@ -61,7 +61,27 @@ Item {
     property string message: "Scans do not write files. Review and approve changes before applying them."
     property bool messageError: false
     readonly property bool busy: backend.busy
-    readonly property color secondaryText: Qt.rgba(root.theme.foreground.r, root.theme.foreground.g, root.theme.foreground.b, 0.75)
+    readonly property color secondaryText: root.theme.muted
+    property var menuEntry: null
+    property bool menuNoticeDismissed: false
+    // Distinguishes an empty scan from one that never succeeded.
+    property bool loaded: false
+    property bool loadFailed: false
+    property bool setupOffered: false
+    readonly property var setupGuide: inventoryData.setup || ({})
+    readonly property var setupSteps: {
+        let library = inventoryData.library || []
+        let clients = environments.filter(function(item) { return item.availability === "local" })
+        let linked = library.some(function(row) { return (row.linked_targets || []).length > 0 || (row.bindings || []).some(function(binding) { return binding.exposure !== "detached" }) })
+        return [
+            {id: "scope", done: loaded},
+            {id: "catalog", done: canWrite},
+            {id: "clients", done: clients.length > 0},
+            {id: "skill", done: canWrite && library.length > 0},
+            {id: "link", done: canWrite && linked}
+        ]
+    }
+    readonly property int setupDone: setupSteps.filter(function(step) { return step.done }).length
     readonly property var rows: tab === 1 ? (inventoryData.library || []) : (inventoryData.skills || [])
     readonly property var filtered: rows.filter(function(row) {
         let labels = (row.tools || row.owned_targets || []).join(" ")
@@ -93,7 +113,8 @@ Item {
         return Number(b.configured) - Number(a.configured) || a.spec.instance_id.localeCompare(b.spec.instance_id)
     }) : []
     readonly property var configuredLocal: inventoryData.configuredLocal || []
-    readonly property string writeBlockReason: recovery.writes_blocked
+    readonly property string writeBlockReason: !loaded ? "Your skills have not been loaded yet. Press Recheck to scan again."
+        : recovery.writes_blocked
         ? (recovery.write_block_reason || "An interrupted operation needs attention. Open Recovery to inspect its exact paths.")
         : inventoryData.initializationRequired ? "Initialize the catalog before registering or linking skills. Scanning remains read-only."
         : inventoryData.migrationRequired ? "Review migration before changing links. Existing skills remain available for inspection."
@@ -168,8 +189,9 @@ Item {
         let flick = nativeScroll.contentItem as Flickable
         if (!flick) return
         let y = item.mapToItem(flick.contentItem, 0, 0).y
-        if (y < flick.contentY) flick.contentY = y
-        else if (y + item.height > flick.contentY + flick.height) flick.contentY = Math.min(flick.contentHeight - flick.height, y + item.height - flick.height)
+        let room = root.theme.space(root.theme.inset)
+        if (y - room < flick.contentY) flick.contentY = Math.max(0, y - room)
+        else if (y + item.height + room > flick.contentY + flick.height) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y + item.height + room - flick.height))
     }
     function beginNative(rows, focusItem) {
         if (busy || preview || !canWrite || !nativeReady) return
@@ -265,8 +287,9 @@ Item {
         requestPreview({operation: "runtime-recovery", environmentIds: runtimeEnvironmentIds.slice(), fieldDisposition: runtimeFieldDisposition,
             dispositions: Object.assign({}, runtimeDispositions)}, focusItem)
     }
-    function setupCatalog() {
-        requestPreview({ operation: inventoryData.initializationRequired ? "initialize" : "migrate" })
+    function setupCatalog() { previewCatalog(null) }
+    function previewCatalog(focusItem) {
+        requestPreview({ operation: inventoryData.initializationRequired ? "initialize" : "migrate" }, focusItem)
     }
     function displayPath(value) {
         let path = String(value || "")
@@ -282,12 +305,27 @@ Item {
             demo = nextDemo
             project = ""
             sourceRoot = ""
+            loaded = false
+            setupOffered = false
             inventoryData = ({ skills: [], library: [], policy_operations: [], warnings: [] })
         }
         opened = true
         closing = false
         refresh()
-        Qt.callLater(function() { searchField.forceActiveFocus() })
+        Qt.callLater(function() { if (searchField.visible) searchField.forceActiveFocus() })
+    }
+    function offerSetup() {
+        // Only the first inventory may open Setup, so a rescan never pulls the user back.
+        if (setupOffered) return
+        setupOffered = true
+        if (demo || project || !inventoryData.initializationRequired || recovery.writes_blocked || setupGuide.autoOpen === false
+                || tab !== 0 || dialog !== "" || preview || query !== "" || selectedRows.length > 0) return
+        navigate(6)
+        Qt.callLater(function() { setupView.focusNext() })
+    }
+    function setSetupAutoOpen(value) {
+        if (busy) return
+        request({ action: "setup-preference", autoOpen: value })
     }
     function close() {
         preview = null
@@ -507,6 +545,7 @@ Item {
         else if (view === "validate") navigate(3)
         else if (view === "controls") navigate(4)
         else if (view === "workspace") navigate(5)
+        else if (view === "setup") navigate(6)
         else if (view === "import") beginShare(true)
         else if (view === "details" && rows.length) showDetails(rows[0])
         else navigate(0)
@@ -529,10 +568,18 @@ Item {
             }
             if (result.skills) {
                 root.inventoryData = result
+                root.loaded = true
+                root.loadFailed = false
                 root.project = result.project || ""
                 root.sourceRoot = root.requestedSource
                 if (!root.preserveNotice) root.message = "Scan complete. This scan did not change any files."
                 root.preserveNotice = false
+                root.offerSetup()
+                if (root.tab === 6 && !root.busy) Qt.callLater(setupView.scanned)
+            } else if (result.setupPreference) {
+                root.inventoryData = Object.assign({}, root.inventoryData, {setup: Object.assign({}, root.setupGuide, {autoOpen: result.setupPreference.autoOpen})})
+                root.message = result.setupPreference.autoOpen ? "Setup will open on start until you have a catalog." : "Setup will not open on its own. You can open it from the sidebar at any time."
+                Qt.callLater(setupView.scanned)
             } else if (result.nativeInspection) {
                 root.nativeInspection = result.nativeInspection
                 root.message = "Version inspection complete. Settings unchanged; runtime: not verified. Request a new preview to qualify native configuration."
@@ -573,6 +620,8 @@ Item {
         function onFailed(error) {
             root.messageError = true
             root.message = error
+            if (!root.loaded) root.loadFailed = true
+            if (root.tab === 6 && root.dialog === "") Qt.callLater(setupView.scanned)
             root.preview = null
             root.token = ""
             let details = root.backend.failureDetails ? root.backend.failureDetails.nativeActivation : null
@@ -595,19 +644,31 @@ Item {
         Keys.onEscapePressed: root.dismiss()
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: root.theme.space(22)
-                spacing: root.theme.space(14)
+                anchors.margins: root.theme.space(root.theme.inset)
+                spacing: root.theme.space(root.theme.gap)
                 visible: root.dialog === "" && !root.preview
                 RowLayout {
                     Layout.fillWidth: true
-                    ColumnLayout {
-                        Label { theme: root.theme; text: "SyncAgentSkills"; font.pixelSize: root.theme.space(25); font.bold: true }
-                        Label { theme: root.theme; text: root.hostLabel + (root.demo ? "  /  SAMPLE DATA" : ""); color: root.theme.accent; font.pixelSize: root.theme.font.caption }
+                    spacing: root.theme.space(root.theme.unit)
+                    Image {
+                        source: Qt.resolvedUrl("sync-agent-skills.svg")
+                        sourceSize: Qt.size(root.theme.space(26), root.theme.space(26))
+                        Layout.preferredWidth: root.theme.space(26)
+                        Layout.preferredHeight: root.theme.space(26)
+                        Accessible.ignored: true
                     }
-                    Item { Layout.fillWidth: true }
+                    Label { theme: root.theme; text: "SyncAgentSkills"; color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
+                    Label { theme: root.theme; Layout.fillWidth: true; Layout.leftMargin: root.theme.space(root.theme.unit); text: root.hostLabel + (root.demo ? "  /  SAMPLE DATA" : ""); color: root.demo ? root.theme.warning : root.theme.muted; font.pixelSize: root.theme.font.caption; elide: Text.ElideRight; wrapMode: Text.NoWrap }
                     ActionButton { theme: root.theme; text: "Link from path…"; enabled: !root.busy && root.canWrite; onClicked: root.beginShare(true) }
-                    ActionButton { theme: root.theme; text: "+ New skill"; enabled: !root.busy; primary: root.tab === 2; onClicked: root.navigate(2) }
-                    ActionButton { theme: root.theme; text: "Close"; onClicked: root.close() }
+                    ActionButton { theme: root.theme; text: "New skill"; enabled: !root.busy; primary: root.tab === 2; onClicked: root.navigate(2) }
+                    ActionButton { theme: root.theme; objectName: "closeWindow"; symbol: true; text: root.theme.closeMark; hint: "Close"; Accessible.name: "Close"; onClicked: root.close() }
+                }
+                Rule { theme: root.theme; Layout.fillWidth: true }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: !!root.menuEntry && root.menuEntry.status === "failed" && !root.menuNoticeDismissed && root.tab !== 6
+                    Label { theme: root.theme; objectName: "menuNotice"; Layout.fillWidth: true; text: root.menuEntry ? root.menuEntry.message : ""; color: root.theme.warning; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 3; elide: Text.ElideRight }
+                    ActionButton { theme: root.theme; objectName: "dismissMenuNotice"; text: "Dismiss"; onClicked: root.menuNoticeDismissed = true }
                 }
                 StartupBanner { Layout.fillWidth: true; host: root }
                 Field { theme: root.theme;
@@ -625,25 +686,28 @@ Item {
                     Layout.fillHeight: true
                     spacing: root.theme.space(16)
                     ColumnLayout {
-                        Layout.preferredWidth: Math.min(root.theme.space(205), root.width * 0.26)
-                        Layout.maximumWidth: Math.min(root.theme.space(205), root.width * 0.26)
+                        Layout.preferredWidth: Math.min(root.theme.space(200), root.width * 0.26)
+                        Layout.maximumWidth: Math.min(root.theme.space(200), root.width * 0.26)
                         Layout.fillHeight: true
-                        spacing: root.theme.space(6)
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "All skills  ·  " + (root.inventoryData.skills || []).length; primary: root.tab === 0; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(0) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Library  ·  " + (root.inventoryData.library || []).length; primary: root.tab === 1; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(1) }
-                        Item { Layout.preferredHeight: root.theme.space(14) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Scope & sources"; primary: root.tab === 5; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(5) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Validate"; primary: root.tab === 3; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(3) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Recovery & legacy"; primary: root.tab === 4; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(4) }
+                        spacing: root.theme.space(2)
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "All skills  ·  " + (root.inventoryData.skills || []).length; primary: root.tab === 0; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(0) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Library  ·  " + (root.inventoryData.library || []).length; primary: root.tab === 1; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(1) }
+                        Item { Layout.preferredHeight: root.theme.space(root.theme.gap) }
+                        ActionButton { theme: root.theme; objectName: "openSetup"; flat: true; Layout.fillWidth: true; text: "Setup" + (root.loaded ? "  ·  " + root.setupDone + "/" + root.setupSteps.length : ""); primary: root.tab === 6; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(6) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Scope & sources"; primary: root.tab === 5; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(5) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Validate"; primary: root.tab === 3; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(3) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Recovery & legacy"; primary: root.tab === 4; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(4) }
                         Item { Layout.fillHeight: true }
                         Label { theme: root.theme; Layout.fillWidth: true; text: root.project ? "PROJECT SCOPE" : "USER-WIDE"; color: root.theme.accent; font.pixelSize: root.theme.font.caption; font.bold: true }
-                        Label { theme: root.theme; Layout.fillWidth: true; text: root.project ? root.displayPath(root.project) : "Applies across projects"; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 3; elide: Text.ElideMiddle }
+                        Label { theme: root.theme; Layout.fillWidth: true; text: root.project ? root.displayPath(root.project) : "All projects"; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 3; elide: Text.ElideMiddle }
                     }
+                    Rectangle { Layout.fillHeight: true; implicitWidth: 1; color: root.theme.border }
                     Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         Browser { id: browser; anchors.fill: parent; host: root; visible: root.tab < 2 }
                         Workspace { anchors.fill: parent; host: root; visible: root.tab === 5 }
+                        SetupView { id: setupView; objectName: "setupView"; anchors.fill: parent; host: root; visible: root.tab === 6 }
                         Tools { anchors.fill: parent; host: root; visible: root.tab === 4 }
                         Controls.ScrollView {
                             anchors.fill: parent
@@ -691,6 +755,7 @@ Item {
                         }
                     }
                 }
+                Rule { theme: root.theme; Layout.fillWidth: true }
                 Label { theme: root.theme;
                     Layout.fillWidth: true
                     visible: root.tab === 1 && root.selectedRows.length > 0
@@ -701,7 +766,7 @@ Item {
                     font.pixelSize: root.theme.font.bodySmall
                 }
                 Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.nativeReady; text: "Native activation requires a backend with the native activation protocol. Saved links do not establish native intent or runtime loading."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
-                Label { theme: root.theme; Layout.fillWidth: true; visible: root.messageError; text: root.message; color: root.theme.urgent; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 4; elide: Text.ElideRight }
+                Label { theme: root.theme; Layout.fillWidth: true; visible: root.messageError && !(root.loadFailed && root.tab !== 6); text: root.message; color: root.theme.urgent; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 4; elide: Text.ElideRight }
                 ColumnLayout {
                     Layout.fillWidth: true
                     Label { theme: root.theme;
@@ -714,6 +779,7 @@ Item {
                     }
                     Flow {
                         Layout.fillWidth: true
+                        visible: root.tab !== 6
                         spacing: root.theme.space(6)
                     ActionButton { theme: root.theme; text: "Details…"; visible: root.tab < 2 && root.selectedRows.length === 1; enabled: !root.busy; onClicked: root.showDetails(root.selectedRows[0]) }
                     ActionButton { id: nativeOpener; theme: root.theme; objectName: "nativeActivation"; text: "Native activation…"; visible: root.tab === 1 && root.selectedRows.length > 0; enabled: !root.busy && root.canWrite && root.nativeReady && !root.hasLegacySelection; onClicked: root.beginNative(null, nativeOpener) }
@@ -722,7 +788,7 @@ Item {
                     ActionButton { theme: root.theme; text: "Forget…"; danger: true; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.hasLegacySelection; enabled: !root.busy && root.canWrite; onClicked: root.libraryAction("forget") }
                     ActionButton { theme: root.theme; objectName: "cleanupLegacy"; text: "Legacy cleanup…"; danger: true; visible: root.tab === 1 && root.selectedRows.length > 0 && (root.hasLegacySelection || root.inventoryData.schemaVersion === 1); enabled: !root.busy && (root.canWrite || root.canLegacyWrite); onClicked: root.canLegacyWrite ? root.legacyRemove() : root.libraryAction("legacy-cleanup") }
                     ActionButton { theme: root.theme; text: "Add to catalog…"; visible: root.tab === 0; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0; onClicked: root.registerSelected() }
-                    ActionButton { theme: root.theme; text: "Rescan"; enabled: !root.busy; onClicked: root.refresh() }
+                    ActionButton { theme: root.theme; text: "Rescan"; visible: root.tab !== 6; enabled: !root.busy; onClicked: root.refresh() }
                     ActionButton { theme: root.theme; text: root.tab === 1 ? "Link to environments…" : "Link selected…"; visible: root.tab < 2; primary: true; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0 && !root.hasLegacySelection; onClicked: root.beginShare(false) }
                     }
                 }
@@ -730,8 +796,8 @@ Item {
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: root.theme.space(24)
-                spacing: root.theme.space(12)
+                anchors.margins: root.theme.space(root.theme.inset)
+                spacing: root.theme.space(root.theme.gap)
                 visible: !!root.preview || root.dialog !== ""
                 Preview { Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !!root.preview }
                 RuntimeProfileDialog { id: runtimeEditor; objectName: "runtimeEditor"; Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !root.preview && (root.dialog === "runtime-profile" || root.dialog === "runtime-recovery") }
@@ -741,7 +807,7 @@ Item {
                     visible: !root.preview && root.dialog === "native"
                     RowLayout {
                         Layout.fillWidth: true
-                        Label { theme: root.theme; Layout.fillWidth: true; text: "Native activation · " + root.nativeSources.length + (root.nativeSources.length === 1 ? " source" : " sources"); font.pixelSize: root.theme.space(24); font.bold: true }
+                        Label { theme: root.theme; Layout.fillWidth: true; text: "Native activation · " + root.nativeSources.length + (root.nativeSources.length === 1 ? " source" : " sources"); color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
                         ActionButton { theme: root.theme; text: "Cancel"; enabled: !root.busy; onClicked: root.cancelDialog() }
                     }
                     Controls.ScrollView {
@@ -799,7 +865,7 @@ Item {
                     visible: !root.preview && root.dialog === "details"
                     spacing: root.theme.space(14)
                     RowLayout {
-                        Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.detailRow.name : "Skill details"; font.pixelSize: root.theme.space(24); font.bold: true }
+                        Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.detailRow.name : "Skill details"; color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
                         ActionButton { theme: root.theme; text: "Back"; onClicked: root.cancelDialog() }
                     }
                     Controls.ScrollView {

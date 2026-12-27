@@ -12,7 +12,7 @@ ColumnLayout {
     onVisibleChanged: if (visible) Qt.callLater(function() { if (view.visible) cancelButton.forceActiveFocus() })
     RowLayout {
         Layout.fillWidth: true
-        Label { theme: view.theme; Layout.fillWidth: true; text: view.host.linkOperation === "detach" ? "Unlink selected environments" : view.importing ? "Link a local skill" : "Link selected skills"; font.pixelSize: view.theme.space(24); font.bold: true }
+        Label { theme: view.theme; Layout.fillWidth: true; text: view.host.linkOperation === "detach" ? "Unlink selected environments" : view.importing ? "Link a local skill" : "Link selected skills"; color: view.theme.accent; font.pixelSize: view.theme.heading; font.bold: true }
         ActionButton { id: cancelButton; theme: view.theme; text: "Cancel"; enabled: !view.host.busy; onClicked: view.host.cancelDialog() }
     }
     Controls.ScrollView {
@@ -40,7 +40,8 @@ ColumnLayout {
                 theme: view.theme
                 objectName: "catalogOnly"
                 visible: view.importing || view.host.tab === 0
-                text: view.host.catalogOnly ? "☑  Catalog only · no links" : "☐  Catalog only · no links"
+                check: true
+                text: "Catalog only · no links"
                 primary: view.host.catalogOnly
                 Accessible.role: Accessible.CheckBox
                 Accessible.name: "Add to catalog without links"

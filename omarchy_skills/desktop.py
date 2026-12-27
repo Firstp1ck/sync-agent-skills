@@ -18,6 +18,8 @@ def main() -> int:
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QGuiApplication, QIcon
         from PySide6.QtQml import QQmlApplicationEngine
+        from .desktop_appearance import Appearance
+        from .desktop_menu import MenuEntry
         from .desktop_transport import DesktopBackend
     except ModuleNotFoundError as exc:
         if exc.name and exc.name.startswith("PySide6"):
@@ -28,10 +30,14 @@ def main() -> int:
     app.setApplicationName("sync-agent-skills")
     app.setApplicationDisplayName("SyncAgentSkills")
     app.setOrganizationName("Firstpick")
+    # Compositors match a window to its menu entry by this name.
+    app.setDesktopFileName("sync-agent-skills")
     app.setWindowIcon(QIcon(str(qml_directory() / "sync-agent-skills.svg")))
     backend = DesktopBackend(demo=args.demo)
+    appearance = Appearance(app.styleHints())
+    menu_entry = None if args.demo else MenuEntry(backend)
     engine = QQmlApplicationEngine()
-    engine.setInitialProperties({"backend": backend, "demo": args.demo})
+    engine.setInitialProperties({"backend": backend, "demo": args.demo, "appearance": appearance, "menuEntry": menu_entry})
     engine.load(QUrl.fromLocalFile(str(qml_directory() / "Desktop.qml")))
     if not engine.rootObjects():
         backend.shutdown()

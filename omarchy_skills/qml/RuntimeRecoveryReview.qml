@@ -15,8 +15,9 @@ ColumnLayout {
         let flick = scrollView.contentItem as Flickable
         if (!flick) return
         let y = item.mapToItem(flick.contentItem, 0, 0).y
-        if (y < flick.contentY) flick.contentY = y
-        else if (y + item.height > flick.contentY + flick.height) flick.contentY = Math.min(flick.contentHeight - flick.height, y + item.height - flick.height)
+        let room = view.theme.space(view.theme.inset)
+        if (y - room < flick.contentY) flick.contentY = Math.max(0, y - room)
+        else if (y + item.height + room > flick.contentY + flick.height) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y + item.height + room - flick.height))
     }
     Label { theme: view.theme; Layout.fillWidth: true; font.bold: true; text: "Runtime field and filesystem recovery"; color: view.theme.accent }
     Label { theme: view.theme; Layout.fillWidth: true; text: "Store: " + (view.recovery.store || "unavailable") + "\n" + view.host.runtimeProfileLabel(view.recovery.profile) + "\nExternal progress: " + (view.recovery.externalProgress || "unknown") + " · Field state: " + (view.recovery.fieldState || "unknown"); wrapMode: Text.WrapAnywhere; color: view.host.secondaryText }
@@ -37,7 +38,7 @@ ColumnLayout {
             Label { theme: view.theme; Layout.fillWidth: true; text: conflict.modelData; color: view.theme.urgent; wrapMode: Text.WrapAnywhere }
             ActionButton {
                 theme: view.theme; objectName: "preserveRuntime-" + conflict.modelData; Layout.fillWidth: true; leftAlign: true
-                text: (primary ? "☑  " : "☐  ") + (view.host.runtimeRetainedDispositions[conflict.modelData] === "preserve-external" ? "Retain previously approved preservation" : "Preserve external changes at this exact path")
+                check: true; text: (view.host.runtimeRetainedDispositions[conflict.modelData] === "preserve-external" ? "Retain previously approved preservation" : "Preserve external changes at this exact path")
                 primary: view.host.runtimeDispositions[conflict.modelData] === "preserve-external"; enabled: !view.host.busy && view.host.runtimeRetainedDispositions[conflict.modelData] !== "preserve-external"
                 Accessible.role: Accessible.CheckBox; Accessible.name: "Preserve external changes at " + conflict.modelData; Accessible.checkable: true; Accessible.checked: primary; Accessible.onToggleAction: if (enabled) clicked()
                 onActiveFocusChanged: view.reveal(this); onClicked: view.host.toggleRuntimeConflict(conflict.modelData)

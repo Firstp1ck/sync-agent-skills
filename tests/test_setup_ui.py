@@ -1,0 +1,305 @@
+"""First-run Setup behavior in the shared QML, offscreen in temporary homes."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_v2_desktop as v2
+
+if v2.HAS_QT:
+    from PySide6.QtCore import QObject, Property, QTimer, QUrl, Qt, Signal, Slot
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtQml import QQmlApplicationEngine
+    from PySide6.QtTest import QTest
+    from omarchy_skills import desktop_transport as transport
+    from omarchy_skills.desktop import qml_directory
+    from omarchy_skills.desktop_menu import MenuEntry
+
+    class Backend(v2.FixtureBackend):
+        """Answers `list` with the inventory, or fails while `error` is set."""
+        error = ""
+
+        def finish_list(self):
+            if self.error:
+                self.is_busy = False
+                self.busyChanged.emit()
+                self.failed.emit(self.error)
+            else:
+                super().finish_list()
+
+    class Menu(QObject):
+        changed = Signal()
+
+        def __init__(self, status, message):
+            super().__init__()
+            self.values, self.added = (status, message), 0
+
+        @Property(str, notify=changed)
+        def status(self):
+            return self.values[0]
+
+        @Property(str, notify=changed)
+        def message(self):
+            return self.values[1]
+
+        @Property(str, notify=changed)
+        def path(self):
+            return "/fixture/applications/sync-agent-skills.desktop"
+
+        @Slot()
+        def add(self):
+            self.added += 1
+            self.values = ("created", "Added.")
+            self.changed.emit()
+
+
+@unittest.skipUnless(v2.HAS_QT, "Install the optional GUI dependencies")
+class SetupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="skill-manager-setup-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        (self.home / "run").mkdir(mode=0o700)
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        environment = patch.dict(os.environ, {"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "XDG_DATA_HOME": str(self.home / ".local/share"), "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_DATA_DIRS": str(self.home / "system"), "XDG_RUNTIME_DIR": str(self.home / "run"),
+            "PATH": str(self.bin), "QML_DISABLE_DISK_CACHE": "1"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.app = QGuiApplication.instance() or QGuiApplication([])
+        self.app.setQuitOnLastWindowClosed(False)
+        self.diagnostics, self.engines, self.workers, self.kept = [], [], [], []
+
+    def tearDown(self):
+        for engine in self.engines:
+            for window in engine.rootObjects():
+                window.setProperty("readyToClose", True)
+                window.close()
+            engine.deleteLater()
+        for worker in self.workers:
+            worker.shutdown()
+            self.wait(lambda: worker._process.state() == transport.QProcess.ProcessState.NotRunning)
+        self.app.processEvents()
+        self.assertFalse(self.diagnostics, "\n".join(self.diagnostics))
+
+    def wait(self, predicate, seconds=10):
+        end = v2.time.monotonic() + seconds
+        while not predicate() and v2.time.monotonic() < end:
+            QTest.qWait(10)
+        self.assertTrue(predicate(), "Timed out waiting for Setup")
+
+    def inventory(self, version=None, setup=True, auto_open=True, **values):
+        data = v2.inventory_fixture(self.home, version)
+        if setup:
+            data["setup"] = {"autoOpen": auto_open, "node": False, "clients": []}
+        return {**data, **values}
+
+    def open(self, backend, *, demo=False, menu=None, settle=True):
+        engine = QQmlApplicationEngine()
+        engine.warnings.connect(lambda warnings: self.diagnostics.extend(item.toString() for item in warnings))
+        self.engines.append(engine)
+        self.kept += [backend, menu]
+        engine.setInitialProperties({"backend": backend, "demo": demo, "menuEntry": menu})
+        engine.load(QUrl.fromLocalFile(str(qml_directory() / "Desktop.qml")))
+        self.assertTrue(engine.rootObjects(), self.diagnostics)
+        self.window = engine.rootObjects()[0]
+        self.content = self.window.findChild(QObject, "skillContent")
+        if settle:
+            self.settle(backend)
+        return self.content
+
+    def settle(self, backend):
+        self.wait(lambda: not backend.busy and (self.content.property("loaded") or self.content.property("loadFailed")))
+        QTest.qWait(40)
+
+    def item(self, name, root=None):
+        root = root or self.window.contentItem()
+        if root.objectName() == name and root.isVisible():
+            return root
+        return next((found for child in root.childItems() if (found := self.item(name, child))), None)
+
+    def text(self, name):
+        item = self.item(name)
+        self.assertIsNotNone(item, name)
+        return item.property("text")
+
+    def press(self, name):
+        item = self.item(name)
+        self.assertIsNotNone(item, name)
+        self.assertTrue(item.property("enabled"), name)
+        item.forceActiveFocus()
+        QTest.keyClick(self.window, Qt.Key.Key_Space)
+        QTest.qWait(30)
+
+    def focused(self):
+        item = self.window.activeFocusItem()
+        return item.objectName() if item else ""
+
+    def test_new_user_starts_in_setup_once_without_any_write_request(self):
+        backend = Backend(self.inventory())
+        content = self.open(backend)
+        self.assertEqual((content.property("tab"), self.focused()), (6, "setupAction-catalog"))
+        self.assertEqual([request["action"] for request in backend.requests], ["list"])
+        self.press("setupLeave")
+        self.assertEqual(content.property("tab"), 0)
+        content.refresh(False)
+        self.settle(backend)
+        self.assertEqual(content.property("tab"), 0, "A rescan must not force Setup open again")
+        self.press("openSetup")
+        self.assertEqual(content.property("tab"), 6)
+
+    def test_setup_does_not_open_on_its_own_when_something_else_comes_first(self):
+        blocked = {"status": "recoverable", "pending": True, "writes_blocked": True, "write_block_reason": "Recover first", "conflicts": [], "paths": []}
+        cases = {"demo": (self.inventory(), True), "existing catalog": (self.inventory(2), False), "migration": (self.inventory(1), False),
+                 "recovery": (self.inventory(recovery=blocked), False),
+                 "opted out": (self.inventory(auto_open=False), False)}
+        for name, (inventory, demo) in cases.items():
+            with self.subTest(name):
+                content = self.open(Backend(inventory), demo=demo)
+                self.assertEqual(content.property("tab"), 0)
+                self.press("openSetup")
+                self.assertEqual(content.property("tab"), 6)
+
+    def test_setup_does_not_interrupt_a_search_typed_during_the_first_scan(self):
+        backend = Backend(self.inventory())
+        content = self.open(backend, settle=False)
+        content.setProperty("query", "review")
+        self.settle(backend)
+        self.assertEqual(content.property("tab"), 0)
+
+    def test_recovery_is_the_catalog_action_while_writes_are_blocked(self):
+        blocked = {"status": "recoverable", "pending": True, "writes_blocked": True, "write_block_reason": "Recover first", "conflicts": [], "paths": []}
+        content = self.open(Backend(self.inventory(recovery=blocked)))
+        content.navigate(6)
+        QTest.qWait(30)
+        self.assertIsNone(self.item("setupAction-catalog"))
+        self.press("setupAction-recovery")
+        self.assertEqual(content.property("tab"), 4)
+
+    def test_opt_out_uses_the_backend_and_returns_focus(self):
+        backend = Backend(self.inventory())
+        self.open(backend)
+        self.press("setupAutoOpen")
+        self.assertEqual(backend.requests[-1], {"action": "setup-preference", "autoOpen": False, "project": ""})
+        backend.completed.emit({"setupPreference": {"autoOpen": False}})
+        QTest.qWait(30)
+        self.assertFalse(self.item("setupAutoOpen").property("primary"))
+        self.assertEqual(self.focused(), "setupAutoOpen")
+        self.assertEqual(self.content.property("tab"), 6)
+
+    def test_backend_without_setup_data_still_offers_the_steps(self):
+        content = self.open(Backend(self.inventory(setup=False)))
+        self.assertEqual(content.property("tab"), 6)
+        self.assertIsNotNone(self.item("setupAction-catalog"))
+        self.assertIsNone(self.item("setupAutoOpen"))
+
+    def test_failed_first_scan_can_be_rechecked(self):
+        backend = Backend(self.inventory())
+        backend.error = "PyYAML is missing"
+        content = self.open(backend)
+        self.assertEqual((content.property("loaded"), content.property("tab")), (False, 0))
+        backend.error = ""
+        self.press("retryLoad")
+        self.settle(backend)
+        self.assertEqual((content.property("loadFailed"), content.property("tab")), (False, 6))
+
+    def test_failed_menu_entry_is_shown_and_can_be_added(self):
+        menu = Menu("failed", "Could not add the menu entry: disk full.")
+        content = self.open(Backend(self.inventory(2)), menu=menu)
+        self.assertIn("disk full", self.text("menuNotice"))
+        content.navigate(6)
+        QTest.qWait(30)
+        self.assertIn("disk full", self.text("setupMenuEntry"))
+        self.press("addMenuEntry")
+        self.assertEqual(menu.added, 1)
+        self.assertIsNone(self.item("addMenuEntry"))
+
+    def bridge(self, **options):
+        worker = transport.DesktopBackend(**options)
+        self.workers.append(worker)
+        return worker
+
+    def test_real_backend_journey_from_empty_home_to_a_link(self):
+        for name in ("pi", "claude"):
+            (self.bin / name).write_text("#!/bin/sh\nexit 1\n")
+            (self.bin / name).chmod(0o755)
+        source = self.home / "originals/review"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text("---\nname: review\ndescription: Review a change.\n---\n\nText.\n")
+        backend = self.bridge()
+        menu = MenuEntry(backend)
+        content = self.open(backend, menu=menu)
+        catalog = self.home / ".local/share/omarchy-skill-manager/state.json"
+        self.assertEqual((content.property("tab"), menu.status), (6, "created"))
+        self.assertFalse(catalog.exists(), "Setup must not create a catalog on its own")
+        self.assertEqual(self.text("setupProgress"), "2 of 5 steps done")
+        self.press("setupClient-pi")
+        self.assertEqual(self.text("setupState-pi-Links"), "Not linked")
+        self.assertEqual(self.text("setupState-pi-Active in session"), "Unknown")
+        self.assertFalse(self.item("setupFeature-pi-link").property("enabled"))
+        self.assertTrue(self.item("setupFeature-pi-profile").property("enabled"))
+
+        self.press("setupAction-catalog")
+        self.wait(lambda: not backend.busy)
+        self.assertFalse(catalog.exists(), "A preview must not write")
+        self.press("applyChanges")
+        self.wait(lambda: not backend.busy and content.property("canWrite"))
+        self.assertTrue(catalog.exists())
+        self.assertEqual(self.text("setupProgress"), "3 of 5 steps done")
+
+        self.press("setupAction-import")
+        content.setProperty("importPath", str(source))
+        content.toggleEnvironment("claude")
+        content.submitShare()
+        self.wait(lambda: not backend.busy)
+        self.press("applyChanges")
+        self.wait(lambda: not backend.busy and not content.property("preview"))
+        QTest.qWait(40)
+        content.navigate(6)
+        QTest.qWait(30)
+        self.assertEqual(self.text("setupProgress"), "5 of 5 steps done")
+        self.assertEqual((self.home / ".claude/skills/review").resolve(), source.resolve())
+        self.press("setupClient-claude")
+        self.assertEqual(self.text("setupState-claude-Links"), "Configured")
+        self.assertEqual(self.text("setupState-claude-Active in session"), "Unknown")
+        self.assertEqual(self.text("setupLeave"), "Finish")
+
+        # Each client action opens the existing review; none of them writes.
+        before = catalog.read_bytes()
+        self.press("setupFeature-pi-native")
+        self.assertEqual(content.property("tab"), 1)
+        self.assertIn("Native activation", content.property("message"))
+        content.navigate(6)
+        QTest.qWait(30)
+        self.press("setupFeature-pi-profile")
+        self.assertEqual(content.property("dialog"), "runtime-profile")
+        self.assertEqual(catalog.read_bytes(), before)
+
+    def test_demo_backend_keeps_browsing_and_adds_no_menu_entry(self):
+        content = self.open(self.bridge(demo=True), demo=True)
+        self.assertEqual(content.property("tab"), 0)
+        self.press("openSetup")
+        self.assertIsNone(self.item("setupMenuEntry"))
+        self.assertFalse((self.home / ".local/share/applications").exists())
+
+    def test_missing_yaml_names_the_package_and_the_interpreter(self):
+        code = transport.START.replace('find_spec("yaml")', 'find_spec("yaml_is_not_installed")')
+        self.assertNotEqual(code, transport.START)
+        backend = self.bridge(command=[sys.executable, "-c", code])
+        menu = MenuEntry(backend)
+        content = self.open(backend, menu=menu)
+        self.assertTrue(content.property("loadFailed"))
+        self.assertIn("PyYAML is missing", content.property("message"))
+        self.assertIn(sys.executable, content.property("message"))
+        self.assertIsNotNone(self.item("retryLoad"))
+        self.assertEqual(menu.status, "pending", "Only a working start may add a menu entry")
+
+
+if __name__ == "__main__":
+    unittest.main()

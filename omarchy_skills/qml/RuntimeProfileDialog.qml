@@ -111,13 +111,14 @@ ColumnLayout {
         let flick = editorScroll.contentItem as Flickable
         if (!flick) return
         let y = item.mapToItem(flick.contentItem, 0, 0).y
-        if (y < flick.contentY) flick.contentY = y
-        else if (y + item.height > flick.contentY + flick.height) flick.contentY = Math.min(flick.contentHeight - flick.height, y + item.height - flick.height)
+        let room = view.theme.space(view.theme.inset)
+        if (y - room < flick.contentY) flick.contentY = Math.max(0, y - room)
+        else if (y + item.height + room > flick.contentY + flick.height) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y + item.height + room - flick.height))
     }
     onVisibleChanged: if (visible) Qt.callLater(function() { if (view.visible) backButton.forceActiveFocus() })
     RowLayout {
         Layout.fillWidth: true
-        Label { theme: view.theme; Layout.fillWidth: true; text: view.recovering ? "Recover runtime profile" : "Saved runtime profile"; font.pixelSize: view.theme.space(24); font.bold: true }
+        Label { theme: view.theme; Layout.fillWidth: true; text: view.recovering ? "Recover runtime profile" : "Saved runtime profile"; color: view.theme.accent; font.pixelSize: view.theme.heading; font.bold: true }
         ActionButton { id: backButton; theme: view.theme; objectName: "backRuntimeProfile"; text: "Back"; enabled: !view.host.busy; onClicked: view.host.cancelDialog() }
     }
     Controls.ScrollView {
@@ -153,7 +154,7 @@ ColumnLayout {
                     ActionButton {
                         theme: view.theme; objectName: "runtimeConsumer-" + consumer.modelData.environmentId; Layout.fillWidth: true; leftAlign: true
                         visible: consumer.modelData.environmentId !== view.environmentId
-                        text: (primary ? "☑  " : "☐  ") + "Also select " + consumer.modelData.label + " · " + consumer.modelData.environmentId
+                        check: true; text: "Also select " + consumer.modelData.label + " · " + consumer.modelData.environmentId
                         primary: view.selectedEnvironmentIds.indexOf(consumer.modelData.environmentId) >= 0; enabled: !view.host.busy
                         Accessible.role: Accessible.CheckBox; Accessible.checkable: true; Accessible.checked: primary; Accessible.onToggleAction: if (enabled) clicked()
                         onActiveFocusChanged: view.reveal(this); onClicked: view.toggleConsumer(consumer.modelData.environmentId)
@@ -197,7 +198,7 @@ ColumnLayout {
                         spacing: view.theme.space(4)
                         ActionButton {
                             theme: view.theme; objectName: "runtimeName-" + mapping.modelData.name; Layout.fillWidth: true; leftAlign: true
-                            text: (primary ? "☑  " : "☐  ") + mapping.modelData.name
+                            check: true; text: mapping.modelData.name
                             primary: view.selection === "names" && view.names.indexOf(mapping.modelData.name) >= 0
                             enabled: !view.host.busy && view.selection === "names" && mapping.modelData.selectable === true && view.unavailable.indexOf(mapping.modelData.name) < 0
                             Accessible.role: Accessible.CheckBox; Accessible.name: "Include runtime name " + mapping.modelData.name; Accessible.checkable: true; Accessible.checked: primary
@@ -210,7 +211,7 @@ ColumnLayout {
                 Label { theme: view.theme; Layout.fillWidth: true; visible: view.unavailable.length > 0; text: "Unavailable saved names are retained unless explicitly removed:\n" + view.unavailable.join("\n"); color: view.theme.urgent }
                 ActionButton {
                     theme: view.theme; objectName: "removeUnavailableRuntimeNames"; Layout.fillWidth: true; leftAlign: true; visible: view.unavailable.length > 0
-                    text: (primary ? "☑  " : "☐  ") + "Remove exactly the unavailable names listed above"
+                    check: true; text: "Remove exactly the unavailable names listed above"
                     primary: view.removeUnavailable; enabled: !view.host.busy
                     Accessible.role: Accessible.CheckBox; Accessible.checkable: true; Accessible.checked: primary; Accessible.onToggleAction: if (enabled) clicked()
                     onActiveFocusChanged: view.reveal(this); onClicked: view.removeUnavailable = !view.removeUnavailable
@@ -219,14 +220,14 @@ ColumnLayout {
                 Label { theme: view.theme; Layout.fillWidth: true; text: "Proposed whole selection\n" + view.host.runtimeValueText(view.desired); wrapMode: Text.WrapAnywhere; color: view.theme.accent }
                 ActionButton {
                     theme: view.theme; objectName: "confirmWholeRuntimeProfile"; Layout.fillWidth: true; leftAlign: true
-                    text: (primary ? "☑  " : "☐  ") + "Replace this whole saved profile with the proposed value"
+                    check: true; text: "Replace this whole saved profile with the proposed value"
                     primary: view.wholeConfirmed; enabled: !view.host.busy
                     Accessible.role: Accessible.CheckBox; Accessible.checkable: true; Accessible.checked: primary; Accessible.onToggleAction: if (enabled) clicked()
                     onActiveFocusChanged: view.reveal(this); onClicked: view.wholeConfirmed = !view.wholeConfirmed
                 }
                 ActionButton {
                     theme: view.theme; objectName: "confirmRuntimeSharedImpact"; Layout.fillWidth: true; leftAlign: true
-                    text: (primary ? "☑  " : "☐  ") + "Confirm all listed store consumers and cross-project impact"
+                    check: true; text: "Confirm all listed store consumers and cross-project impact"
                     primary: view.impactConfirmed; enabled: !view.host.busy
                     Accessible.role: Accessible.CheckBox; Accessible.checkable: true; Accessible.checked: primary; Accessible.onToggleAction: if (enabled) clicked()
                     onActiveFocusChanged: view.reveal(this); onClicked: view.impactConfirmed = !view.impactConfirmed

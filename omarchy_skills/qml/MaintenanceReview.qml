@@ -13,8 +13,9 @@ Column {
         let flick = scrollView.contentItem as Flickable
         if (!flick) return
         let y = item.mapToItem(flick.contentItem, 0, 0).y
-        if (y < flick.contentY) flick.contentY = y
-        else if (y + item.height > flick.contentY + flick.height) flick.contentY = Math.min(flick.contentHeight - flick.height, y + item.height - flick.height)
+        let room = view.theme.space(view.theme.inset)
+        if (y - room < flick.contentY) flick.contentY = Math.max(0, y - room)
+        else if (y + item.height + room > flick.contentY + flick.height) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y + item.height + room - flick.height))
     }
 
     Label {
@@ -39,7 +40,7 @@ Column {
                 objectName: "preserveRecovery-" + conflictRow.modelData.path
                 width: parent.width
                 leftAlign: true
-                text: (primary ? "☑  " : "☐  ") + "Preserve external changes at this path"
+                check: true; text: "Preserve external changes at this path"
                 primary: view.host.recoveryDispositions[conflictRow.modelData.path] === "preserve-external"
                 enabled: !view.host.busy && !view.preview.resuming && (conflictRow.modelData.choices || []).indexOf("preserve-external") >= 0
                 Accessible.role: Accessible.CheckBox
@@ -90,7 +91,7 @@ Column {
         objectName: "confirmDowngrade"
         width: parent.width
         visible: view.host.previewOperation === "prepare-downgrade"
-        text: (primary ? "☑  " : "☐  ") + "I reviewed the removals and exact v1 catalog restoration"
+        check: true; text: "I reviewed the removals and exact v1 catalog restoration"
         primary: view.host.downgradeConfirmed
         enabled: !view.host.busy
         Accessible.role: Accessible.CheckBox

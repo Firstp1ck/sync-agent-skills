@@ -32,10 +32,15 @@ Item {
         urgent: Commons.Color.urgent
         border: Commons.Color.popups.border
         cornerRadius: Style.cornerRadius
+        muted: Qt.alpha(Commons.Color.foreground, 0.75)
+        warning: Commons.Color.urgent
+        hover: Style.hoverFillFor(Commons.Color.foreground, Commons.Color.accent)
+        button: Style.font.body
         font: Style.font
         function space(value) { return Style.space(value) }
         function normalFillFor(foreground, accent) { return Style.normalFillFor(foreground, accent) }
         function hoverFillFor(foreground, accent) { return Style.hoverFillFor(foreground, accent) }
+        function pressedFillFor(foreground, accent) { return Style.selectedFillFor(foreground, accent) }
         function selectedFillFor(foreground, accent) { return Style.selectedFillFor(foreground, accent) }
     }
     Host.Backend {

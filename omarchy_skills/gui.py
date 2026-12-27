@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from . import activation, catalog, environments, maintenance, manager, native_qualification, policy, runtime_policy, runtime_transactions
+from . import activation, catalog, environments, maintenance, manager, native_qualification, policy, runtime_policy, runtime_transactions, setup_guide
 from .common import Context, SkillError, TOOLS, clean
 from .skills import inspect_source, validate
 from .storage import apply, apply_reconciliation, recover, recovery_plan, recovery_status
@@ -118,6 +118,8 @@ class Bridge:
             else:
                 result = recover(plan.ctx, plan) if pending["recover"] else apply(plan)
             return {"applied": result, "demo": self.demo}
+        if action == "setup-preference":
+            return {"setupPreference": setup_guide.save_auto_open(self.base, request.get("autoOpen"))}
         # A changed context/list/preview always invalidates the old confirmation.
         self.pending = None
         ctx = self.context(request)
@@ -140,6 +142,7 @@ class Bridge:
                         "environmentFingerprint": None, "bindings": [], "deployments": []}
             data["maintenance"] = maintenance.availability(ctx)
             data["runtimeProfiles"] = runtime_policy.availability(ctx, data, demo=self.demo)
+            data["setup"] = {**setup_guide.describe(data), "autoOpen": setup_guide.auto_open(self.base)}
             return {**data, "home": str(ctx.home), "scope": ctx.scope,
                     "project": str(ctx.project) if ctx.project else "", "demo": self.demo,
                     "targets": {tool: str(ctx.target(tool)) for tool in TOOLS}}

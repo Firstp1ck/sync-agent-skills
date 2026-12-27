@@ -14,9 +14,16 @@ Controls.ApplicationWindow {
     property bool readyToClose: false
     required property var backend
     property bool demo: false
+    property var appearance: null
+    property var menuEntry: null
     property alias workspace: content
-    SystemPalette { id: systemPalette }
-    Theme { id: hostTheme; light: systemPalette.window.hslLightness > 0.5 }
+    Theme { id: hostTheme; light: window.appearance ? window.appearance.light : Application.styleHints.colorScheme === Qt.ColorScheme.Light }
+    Rectangle {
+        anchors.fill: parent
+        color: "transparent"
+        border.color: hostTheme.accent
+        radius: hostTheme.frameRadius
+    }
     onClosing: function(event) {
         if (!readyToClose) {
             event.accepted = false
@@ -30,6 +37,7 @@ Controls.ApplicationWindow {
         theme: hostTheme
         backend: window.backend
         demo: window.demo
+        menuEntry: window.menuEntry
         onCloseRequested: {
             if (window.backend.busy) return
             if (window.backend.shutdown()) { window.readyToClose = true; window.close() }

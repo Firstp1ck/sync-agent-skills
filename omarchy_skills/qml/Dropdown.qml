@@ -17,15 +17,18 @@ Controls.ComboBox {
     displayText: label + ": " + (currentIndex >= 0 ? options[currentIndex].label : "Choose…")
     onActivated: function(index) { changed(options[index].value) }
     activeFocusOnTab: true
-    opacity: enabled ? 1 : 0.45
+    hoverEnabled: true
+    implicitHeight: root.theme.space(root.theme.field)
     font.family: root.theme.font.family
-    font.pixelSize: root.theme.font.body
-    padding: root.theme.space(10)
+    font.pixelSize: root.theme.button
+    padding: 0
+    leftPadding: root.theme.space(root.theme.gap)
     rightPadding: root.theme.space(32)
     Accessible.name: label
     contentItem: Text {
         text: root.displayText
-        color: root.theme.foreground
+        textFormat: Text.PlainText
+        color: root.enabled ? root.theme.accent : Qt.alpha(root.theme.muted, 0.5)
         font: root.font
         elide: Text.ElideRight
         verticalAlignment: Text.AlignVCenter
@@ -33,30 +36,35 @@ Controls.ComboBox {
     indicator: Text {
         x: root.width - width - root.theme.space(12)
         y: (root.height - height) / 2
-        text: "▾"
-        color: root.theme.foreground
+        text: root.theme.openMark
+        color: root.enabled ? root.theme.accent : Qt.alpha(root.theme.muted, 0.5)
+        font.family: root.theme.font.family
+        font.pixelSize: root.theme.font.bodySmall
     }
     background: Rectangle {
-        color: root.theme.surface
-        border.color: root.visualFocus ? root.theme.accent : root.theme.border
-        border.width: root.visualFocus ? 2 : 1
+        color: root.down ? root.theme.pressedFillFor(root.theme.foreground, root.theme.accent)
+            : root.hovered && root.enabled ? root.theme.hoverFillFor(root.theme.foreground, root.theme.accent) : "transparent"
+        border.color: root.visualFocus || root.popup.visible ? root.theme.accent : root.theme.border
         radius: root.theme.cornerRadius
     }
     delegate: Controls.ItemDelegate {
         id: optionDelegate
         required property int index
         required property var modelData
-        width: root.width
+        width: ListView.view ? ListView.view.width : root.width
+        implicitHeight: root.theme.space(28)
+        padding: 0
+        leftPadding: root.theme.space(root.theme.gap)
         text: modelData.label
         highlighted: root.highlightedIndex === index
-        contentItem: Text { text: optionDelegate.text; font: root.font; color: root.theme.foreground; elide: Text.ElideRight }
-        background: Rectangle { color: optionDelegate.highlighted ? root.theme.selectedFillFor(root.theme.foreground, root.theme.accent) : root.theme.surface }
+        contentItem: Text { text: optionDelegate.text; textFormat: Text.PlainText; font: root.font; color: optionDelegate.highlighted ? root.theme.accent : root.theme.foreground; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter }
+        background: Rectangle { radius: root.theme.cornerRadius; color: optionDelegate.highlighted ? root.theme.hoverFillFor(root.theme.foreground, root.theme.accent) : "transparent" }
     }
     popup: Controls.Popup {
-        y: root.height
+        y: root.height + root.theme.space(4)
         width: root.width
-        padding: 1
-        implicitHeight: Math.min(contentItem.implicitHeight + 2, 300)
+        padding: root.theme.space(4)
+        implicitHeight: Math.min(contentItem.implicitHeight + topPadding + bottomPadding, root.theme.space(300))
         contentItem: ListView {
             clip: true
             implicitHeight: contentHeight
@@ -64,6 +72,6 @@ Controls.ComboBox {
             currentIndex: root.highlightedIndex
             Controls.ScrollIndicator.vertical: Controls.ScrollIndicator {}
         }
-        background: Rectangle { color: root.theme.surface; border.color: root.theme.border; radius: root.theme.cornerRadius }
+        background: Rectangle { color: root.theme.surface; border.color: Qt.alpha(root.theme.accent, 0.5); radius: root.theme.cornerRadius }
     }
 }

@@ -5,10 +5,10 @@ Rectangle {
     id: badge
     required property string text
     property bool warning: false
-    readonly property color tone: warning ? badge.theme.urgent : badge.theme.accent
-    implicitWidth: caption.implicitWidth + badge.theme.space(16)
-    implicitHeight: caption.implicitHeight + badge.theme.space(8)
-    color: Qt.rgba(tone.r, tone.g, tone.b, 0.14)
+    property color tone: warning ? badge.theme.urgent : badge.theme.accent
+    implicitWidth: caption.implicitWidth + badge.theme.space(12)
+    implicitHeight: caption.implicitHeight + badge.theme.space(4)
+    color: "transparent"
     border.color: tone
     border.width: 1
     radius: badge.theme.cornerRadius
@@ -20,6 +20,6 @@ Rectangle {
         text: badge.text
         color: badge.tone
         font.bold: true
-        font.pixelSize: badge.theme.font.bodySmall
+        font.pixelSize: badge.theme.font.caption
     }
 }
