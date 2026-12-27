@@ -13,6 +13,9 @@ def qml_directory() -> Path:
 
 
 def _create_application(application):
+    # Theme plugins can read portal settings inside the Qt constructor.
+    # Give Qt the launcher ID before those reads claim the D-Bus connection.
+    application.setDesktopFileName(desktop_entry.APP_ID)
     argv = [sys.argv[0]]
     key = "QT_NO_XDG_DESKTOP_PORTAL"
     if sys.platform != "linux" or key in os.environ:
@@ -52,8 +55,6 @@ def main() -> int:
     app.setApplicationName("sync-agent-skills")
     app.setApplicationDisplayName("SyncAgentSkills")
     app.setOrganizationName("Firstpick")
-    # Compositors match a window to its menu entry by this name.
-    app.setDesktopFileName("sync-agent-skills")
     app.setWindowIcon(QIcon(str(qml_directory() / "sync-agent-skills.svg")))
     backend = DesktopBackend(demo=args.demo)
     appearance = Appearance(app.styleHints())

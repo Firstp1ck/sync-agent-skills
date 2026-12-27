@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from omarchy_skills import desktop, desktop_entry as entry
 
@@ -42,12 +42,21 @@ class EntryTests(unittest.TestCase):
     def register(self, **options):
         return entry.register(environ=self.environ, home=self.home, **options)
 
+    def test_launcher_id_is_available_to_theme_plugins_during_qt_construction(self):
+        self.assertEqual(self.register().status, "created")
+        application = Mock()
+        with patch.dict(os.environ, self.environ):
+            desktop._create_application(application)
+        self.assertEqual(application.mock_calls, [
+            call.setDesktopFileName(entry.APP_ID),
+            call([sys.argv[0]]),
+        ])
+
     @unittest.skipUnless(sys.platform == "linux", "Linux host portal")
     def test_qt_registration_waits_for_a_launcher_without_changing_the_environment(self):
         key = "QT_NO_XDG_DESKTOP_PORTAL"
 
-        def construct(argv):
-            return os.environ.get(key)
+        construct = Mock(side_effect=lambda argv: os.environ.get(key))
 
         with patch.dict(os.environ, self.environ):
             os.environ.pop(key, None)
