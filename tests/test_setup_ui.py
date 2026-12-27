@@ -194,6 +194,66 @@ class SetupTests(unittest.TestCase):
         self.press("applyChanges")
         self.assertEqual(backend.requests[-1]["token"], "single")
 
+    def choose_catalog_filter(self, name, index):
+        control = self.item(name)
+        control.forceActiveFocus()
+        QTest.keyClick(self.window, Qt.Key.Key_Space)
+        QTest.qWait(40)
+        QTest.keyClick(self.window, Qt.Key.Key_Home)
+        for _ in range(index):
+            QTest.keyClick(self.window, Qt.Key.Key_Down)
+        QTest.keyClick(self.window, Qt.Key.Key_Return)
+        QTest.qWait(60)
+        self.assertEqual(control.property("currentIndex"), index)
+
+    def test_catalog_filters_combine_reference_and_note_categories_with_search(self):
+        backend = Backend(self.inventory(2))
+        content = self.open(backend)
+        self.window.resize(760, 640)
+        sources = []
+        for index, (manual, other, refs) in enumerate([
+            (True, True, ["~/one/guide.md", "git"]), (True, False, ["~/two/guide.md"]),
+            (False, True, ["git"]), (False, False, []),
+        ]):
+            notes = (["Manual"] if manual else []) + (["Extra"] if other else []) + refs
+            sources.append({"name": "demo", "path": f"/{index}/SKILL.md", "added": True,
+                            "notes": notes, "manualUse": manual, "otherNotes": ["Extra"] if other else [],
+                            "details": [{"label": "Available here", "items": refs, "attention": False,
+                                         "referenceState": "Available"}] if refs else []})
+        preview = {"catalogSources": sources, "title": "Register original sources", "warnings": [],
+                   "changes": [{"path": "/catalog/state.json", "reason": "metadata", "action": "update"}]}
+        content.setProperty("previewOperation", "register")
+        backend.completed.emit({"preview": preview, "token": "original"})
+        QTest.qWait(60)
+        listing = self.item("catalogList")
+        self.choose_catalog_filter("catalogNotes", 2)
+        self.assertEqual(listing.property("count"), 2)
+        ref = self.item("catalogReference")
+        options = ref.property("options").toVariant()
+        values = [item["value"] for item in options]
+        self.assertIn("ref:~/one/guide.md", values)
+        self.assertIn("ref:~/two/guide.md", values)
+        git = values.index("ref:git")
+        self.assertIn("2", options[git]["label"])
+        self.choose_catalog_filter("catalogReference", git)
+        self.assertEqual(listing.property("count"), 1)
+        self.assertEqual(self.text("catalogSourcePath"), "/0/SKILL.md")
+        self.choose_catalog_filter("catalogNotes", 3)
+        self.assertEqual(listing.property("count"), 2)
+        self.item("catalogSearch").setProperty("text", "absent")
+        QTest.qWait(40)
+        self.assertIsNotNone(self.item("catalogEmpty"))
+        self.press("catalogReset")
+        self.assertEqual(listing.property("count"), 4)
+        self.choose_catalog_filter("catalogReference", values.index("ref:~/two/guide.md"))
+        self.assertEqual(listing.property("count"), 1)
+        self.assertEqual(self.text("catalogSourcePath"), "/1/SKILL.md")
+        self.choose_catalog_filter("catalogReference", values.index("state:Available"))
+        self.assertEqual(listing.property("count"), 3)
+        self.assertIn("all 4", self.text("catalogApproval"))
+        self.press("applyChanges")
+        self.assertEqual(backend.requests[-1]["token"], "original")
+
     def test_catalog_review_filters_only_the_display_and_resets_on_reopen(self):
         backend = Backend(self.inventory(2))
         content = self.open(backend)
@@ -214,7 +274,7 @@ class SetupTests(unittest.TestCase):
             QTest.keyClick(self.window, Qt.Key.Key_Down)
         QTest.qWait(100)
         self.assertGreater(listing.property("contentY"), listing.property("originY"))
-        self.press("catalogNotes")
+        self.choose_catalog_filter("catalogNotes", 1)
         self.assertEqual(self.item("catalogList").property("count"), 1)
         self.assertEqual(self.text("catalogSourcePath"), "/skills/208/SKILL.md")
         self.assertIn("209", self.text("catalogApproval"))

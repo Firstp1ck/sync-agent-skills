@@ -1,3 +1,4 @@
+import json
 import os
 from unittest.mock import patch
 
@@ -9,6 +10,20 @@ from omarchy_skills.skills import discover
 
 
 class CompatibilityTests(CatalogSandbox):
+    def test_catalog_filters_use_exact_references_and_distinguish_manual_from_other_notes(self):
+        for folder in ("one", "two"):
+            (self.home / folder).mkdir()
+            (self.home / folder / "guide.md").touch()
+        self.notes("Read ~/one/guide.md ~/two/guide.md ~/absent ~/absent and `git diff`.",
+                   "disable-model-invocation: true\nmetadata:\n  opencode/autoinvoke: true\n")
+        row = catalog.register(self.ctx, [self.source]).preview()["catalogSources"][0]
+        self.assertTrue(row["manualUse"])
+        self.assertEqual(row["otherNotes"], [])
+        refs = [group for group in row["details"] if "referenceState" in group]
+        self.assertEqual([item for group in refs for item in group["items"]],
+                         ["~/one/guide.md", "~/two/guide.md", "~/absent", "git"])
+        self.assertEqual({group["referenceState"] for group in refs}, {"Available", "Missing"})
+
     def notes(self, body="", extra=""):
         self.skill(self.source, extra=extra)
         entry = self.source / "SKILL.md"
@@ -90,6 +105,34 @@ class CompatibilityTests(CatalogSandbox):
         self.assertIn("more references", notes[-1])
         with patch("omarchy_skills.compatibility.os.access", side_effect=AssertionError):
             discover(self.ctx, [self.source])
+
+    def test_long_references_remain_filterable_when_the_visible_parts_match(self):
+        paths = ["~/" + "a" * 240 + letter + "/guide.md" for letter in "ab"]
+        self.notes(" ".join(paths + paths))
+        row = catalog.register(self.ctx, [self.source]).preview()["catalogSources"][0]
+        group, = row["details"]
+        self.assertEqual(group["referenceState"], "Unchecked")
+        self.assertEqual(len(set(group["items"])), 2)
+        self.assertEqual(group["items"], row["overview"][0]["items"])
+        self.assertTrue(all(len(label) <= 240 for label in group["items"]))
+
+    def test_filter_data_fits_desktop_reply_for_large_unicode_batch(self):
+        # Each non-BMP character expands to a surrogate pair on the JSON wire.
+        # Keep every component below the filesystem's 255-byte name limit.
+        prefix = "~/" + ("\U00010400" * 57 + "/") * 4
+        paths = []
+        for i in range(170):
+            name = f"skill-{i}"
+            folder = self.skill(self.home / name, name)
+            with (folder / "SKILL.md").open("a") as entry:
+                for j in range(16):
+                    entry.write(f"\n{prefix}{i:03}-{j:02}")
+            paths.append(folder)
+        preview = catalog.register(self.ctx, paths).preview()
+        for row in preview["catalogSources"]:
+            self.assertEqual(len(row["details"][0]["items"]), 16)
+        response = json.dumps({"id": 1, "result": {"preview": preview}}, ensure_ascii=True, separators=(",", ":"))
+        self.assertLess(len(response), 32 * 1024 * 1024)
 
     def test_linked_policy_and_outside_paths_stay_unverified(self):
         outside = self.root / "outside"

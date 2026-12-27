@@ -363,14 +363,20 @@ def _catalog_source(source, added):
     notes = [note for note in source.warnings if note != COMPATIBILITY_NOTICE]
     row = {"name": source.name, "path": str(source.file), "added": added, "notes": notes}
     if source.checks:
+        row["manualUse"] = any(check.manual_use for check in source.checks)
         groups = {}
         expanded = {}
         for check in source.checks:
             group = groups.setdefault(check.label, {"label": check.label, "items": [], "attention": check.attention})
             group["items"].append(check.value)
             for label, value in check.rows.items():
-                group = expanded.setdefault(label, {"label": label, "items": [], "attention": check.attention})
-                group["items"].append(value)
+                # Use the existing detail items as filter keys. A second copy
+                # of every path can exceed the desktop response limit.
+                state = check.label if check.reference is not None else None
+                group = expanded.setdefault((label, state), {"label": label, "items": [], "attention": check.attention})
+                if state:
+                    group["referenceState"] = state
+                group["items"].append(check.reference if state else value)
         row["overview"] = sorted(groups.values(), key=lambda group: not group["attention"])
         row["details"] = list(expanded.values())
         details = {check.detail for check in source.checks}

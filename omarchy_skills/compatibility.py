@@ -5,12 +5,12 @@ import os
 import re
 import shutil
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
 
-from .common import clean, node_bytes
+from .common import clean, digest, node_bytes
 
 _MAX_REFERENCES = 16
 _MAX_POLICY_BYTES = 64 * 1024
@@ -32,6 +32,8 @@ class Check:
     value: str
     rows: dict[str, str]
     attention: bool = False
+    manual_use: bool = False
+    reference: str | None = None
 
     @property
     def detail(self) -> str:
@@ -51,8 +53,8 @@ def manual_note(data: dict) -> Check:
     if has_override:
         rows["OpenCode V2"] = ("Automatic selection allowed by opencode/autoinvoke: true"
                                if override == "true" else "Check opencode/autoinvoke in metadata")
-        return Check("Invocation", "Manual use requested · Check OpenCode override", rows, True)
-    return Check("Manual use", "Requested by skill", rows)
+        return Check("Invocation", "Manual use requested · Check OpenCode override", rows, True, manual_use=True)
+    return Check("Manual use", "Requested by skill", rows, manual_use=True)
 
 
 def _field(mapping, key):
@@ -150,18 +152,21 @@ def reference_notes(text: str, home: Path | None) -> list[Check]:
             break
         seen.add(label)
         if len(label) > _MAX_LABEL or clean(label) != label:
-            label = clean(label[:_MAX_LABEL]) + "…"
-            notes.append(Check("Unchecked", label, {"Unchecked": label}, True))
+            # Keep abbreviated menu entries distinct even for identical basenames.
+            suffix = "… " + digest({"reference": label})[:12]
+            label = clean(label[:_MAX_LABEL - len(suffix)]) + suffix
+            check = Check("Unchecked", label, {"Unchecked": label}, True)
         elif kind == "tool":
-            notes.append(Check("Unverified", label, {"Client tool unverified": label}, True))
+            check = Check("Unverified", label, {"Client tool unverified": label}, True)
         elif home is None:
-            notes.append(Check("Unchecked", label, {"Unchecked": label}, True))
+            check = Check("Unchecked", label, {"Unchecked": label}, True)
         elif kind == "env":
             status = "Set" if label.strip("${}") in os.environ else "Unset"
-            notes.append(Check(status, label, {status + " here": label}, status == "Unset"))
+            check = Check(status, label, {status + " here": label}, status == "Unset")
         elif kind in ("pi", "command"):
             status = "Available" if shutil.which(label) else "Missing"
-            notes.append(Check(status, label, {status + " on PATH": label}, status == "Missing"))
+            check = Check(status, label, {status + " on PATH": label}, status == "Missing")
         else:
-            notes.append(_path_note(label, home))
+            check = _path_note(label, home)
+        notes.append(replace(check, reference=label))
     return notes

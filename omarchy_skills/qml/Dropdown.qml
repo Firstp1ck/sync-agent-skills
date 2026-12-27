@@ -8,6 +8,7 @@ Controls.ComboBox {
     property string label: ""
     property string value: ""
     property var options: []
+    property bool wrapOptions: false
     signal changed(string value)
     function close() { popup.close() }
     model: options
@@ -30,7 +31,7 @@ Controls.ComboBox {
         textFormat: Text.PlainText
         color: root.enabled ? root.theme.accent : Qt.alpha(root.theme.muted, 0.5)
         font: root.font
-        elide: Text.ElideRight
+        elide: root.wrapOptions ? Text.ElideMiddle : Text.ElideRight
         verticalAlignment: Text.AlignVCenter
     }
     indicator: Text {
@@ -52,12 +53,20 @@ Controls.ComboBox {
         required property int index
         required property var modelData
         width: ListView.view ? ListView.view.width : root.width
-        implicitHeight: root.theme.space(28)
+        implicitHeight: root.wrapOptions ? Math.max(root.theme.space(28), contentItem.implicitHeight + root.theme.space(10)) : root.theme.space(28)
         padding: 0
         leftPadding: root.theme.space(root.theme.gap)
         text: modelData.label
         highlighted: root.highlightedIndex === index
-        contentItem: Text { text: optionDelegate.text; textFormat: Text.PlainText; font: root.font; color: optionDelegate.highlighted ? root.theme.accent : root.theme.foreground; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter }
+        contentItem: Text {
+            text: optionDelegate.text
+            textFormat: Text.PlainText
+            font: root.font
+            color: optionDelegate.highlighted ? root.theme.accent : root.theme.foreground
+            wrapMode: root.wrapOptions ? Text.WrapAnywhere : Text.NoWrap
+            elide: root.wrapOptions ? Text.ElideNone : Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+        }
         background: Rectangle { radius: root.theme.cornerRadius; color: optionDelegate.highlighted ? root.theme.hoverFillFor(root.theme.foreground, root.theme.accent) : "transparent" }
     }
     popup: Controls.Popup {

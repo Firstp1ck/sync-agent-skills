@@ -102,6 +102,10 @@ Limits per inspected tree: 32 MiB of regular-file data, 10,000 entries, and 32 l
 
 **Validate** and the catalog and linking previews show references found in the selected skill. A reference can be optional or part of an example. The app checks up to 16 distinct references per skill and keeps successful checks visible. In the catalog preview, open **Details** for full paths and client settings. For batches, search also covers collapsed details.
 
+In a batch, **Manual use** shows skills that request explicit invocation. **Other notes** shows skills with additional notes, such as a declared compatibility requirement. A skill can match both. **All references** lets you filter by status or by a specific path, command, variable or client tool. Long or nonprinting references stay unchecked and get a short identifier to distinguish similar entries.
+
+Counts in the menus cover the original batch. The result count reflects both filters and search. **Reset** clears all three. Approval always covers the entire batch.
+
 - **Available here** means the app can read the file or read and enter the folder. Checks cover literal home paths such as `~/docs/guide.md` and `$HOME/docs/`. Dynamic paths and targets outside your home stay unchecked.
 - **Available on PATH** means the app found the command without running it. It recognizes `pi install` and common inline commands such as `git diff`. Client tools like `archwiki_search` need a separate check inside the client.
 - **Set here** reports whether a named Pi, Claude or Codex variable exists in the app environment. Its value stays private. A client can have different permissions, variables and commands.
