@@ -77,6 +77,20 @@ class EntryTests(unittest.TestCase):
         self.assertEqual((self.register().status, self.path.exists()), ("removed", False))
         self.assertEqual((self.register(force=True).status, self.path.exists()), ("created", True))
 
+    def test_requested_entry_keeps_an_existing_record_and_its_target(self):
+        marker = self.home / "config" / entry.APP_ID / "menu-entry"
+        marker.parent.mkdir(parents=True)
+        notes = self.home / "notes"
+        notes.write_text("mine")
+        marker.symlink_to(notes)
+        self.assertEqual(self.register(force=True).status, "created")
+        self.assertEqual((marker.is_symlink(), notes.read_text()), (True, "mine"))
+        self.path.unlink()
+        marker.unlink()
+        marker.symlink_to(self.home / "absent")
+        self.assertEqual(self.register(force=True).status, "created")
+        self.assertFalse((self.home / "absent").exists())
+
     def test_racing_starts_publish_one_complete_entry(self):
         barrier, results = threading.Barrier(8), []
 

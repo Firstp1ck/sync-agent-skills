@@ -15,8 +15,15 @@ ColumnLayout {
     readonly property int currentStep: host.setupSteps.findIndex(function(step) { return !step.done })
     readonly property bool complete: currentStep < 0
     property var expanded: ({})
+    // Without any client, the install list is the next step, so it starts open.
+    readonly property bool missingOpen: expanded["missing"] === undefined ? detected.length === 0 : expanded["missing"]
+    readonly property string blockedText: host.canWrite ? "" : host.recovery.writes_blocked ? "These actions wait for recovery. Choose Inspect recovery in step 2 first."
+        : host.inventoryData.initializationRequired ? "These actions need a catalog. Preview and approve it in step 2 first."
+        : host.inventoryData.migrationRequired ? "These actions need the current catalog format. Review the migration in step 2 first." : host.writeBlockReason
+    // The backend lists no clients while an unreadable catalog waits for recovery.
+    readonly property bool unscanned: host.recovery.writes_blocked === true && !host.inventoryData.environments
     property var returnItem: null
-    readonly property var stateNames: ({missing: "Missing", available: "Not linked", configured: "Configured", unsupported: "Not supported", inspect: "Inspect first", attention: "Needs attention", unknown: "Unknown"})
+    readonly property var stateNames: ({missing: "Missing", available: "Not linked", configured: "Configured", unsupported: "Not supported", inspect: "Check first", attention: "Needs attention", unknown: "Unknown"})
     spacing: theme.space(theme.gap)
 
     function stateTone(state) {
@@ -27,6 +34,7 @@ ColumnLayout {
     }
     function stepText(id) {
         let data = host.inventoryData
+        if (id === "scope" && host.rescanFailed) return "The last scan failed. Everything below is from the scan before it, so recheck before you rely on it."
         if (id === "scope") return host.loaded ? host.scopeLabel + " · " + (data.skills || []).length + " skills found" + (host.sourceRoot ? " · also scans " + host.displayPath(host.sourceRoot) : "") : "The skill folders have not been scanned yet."
         if (id === "catalog") {
             if (host.canWrite) return "The catalog for this scope is ready."
@@ -34,18 +42,19 @@ ColumnLayout {
             return host.writeBlockReason
         }
         if (id === "clients") {
+            if (unscanned) return "Clients were not checked, because an interrupted operation needs recovery first. Finish step 2, then recheck."
             let found = host.environments.filter(function(item) { return item.availability === "local" }).map(function(item) { return item.spec.instance_id })
             return found.length ? "Found " + found.join(", ") + ". Finding a client does not show what it loaded." : "No supported client was found in PATH. Install one yourself, then recheck. Browsing, creating and validating skills work without a client."
         }
         if (id === "skill") {
             let count = (data.library || []).length
-            return !host.canWrite ? "Create the catalog first. You can already browse skills." : count ? count + (count === 1 ? " skill" : " skills") + " in the catalog." : "Add a skill you already have, or create one. Original files stay in place."
+            return !host.canWrite ? "Finish step 2 first." + ((data.skills || []).length ? " You can already browse skills." : "") : count ? count + (count === 1 ? " skill" : " skills") + " in the catalog." : "Add a skill you already have, or create one. Original files stay in place."
         }
-        return !host.canWrite ? "Create the catalog first." : host.setupSteps[4].done ? "At least one catalog skill is assigned to a client." : (data.library || []).length ? "Select a catalog skill in Library, then link it to your clients." : "Add a skill to the catalog first."
+        return !host.canWrite ? "Finish step 2 first." : host.rescanFailed ? "Recheck to confirm the links." : host.brokenLinks > 0 ? (host.setupSteps[4].done ? "A catalog skill is assigned to a client, but " : "No assignment works yet: ") + host.brokenLinks + (host.brokenLinks === 1 ? " link needs" : " links need") + " attention. Open the client below to review." : host.setupSteps[4].done ? "At least one catalog skill is assigned to a client." : (data.library || []).length ? "Select a catalog skill in Library, then link it to your clients." : "Add a skill to the catalog first."
     }
     function stepActions(id) {
         let data = host.inventoryData
-        if (id === "scope") return [{id: "scope", text: "Change…"}]
+        if (id === "scope") return (host.rescanFailed ? [{id: "recheck", text: "Recheck"}] : []).concat([{id: "scope", text: "Change…"}])
         if (id === "catalog") {
             if (host.recovery.writes_blocked) return [{id: "recovery", text: "Inspect recovery"}]
             if (data.initializationRequired) return [{id: "catalog", text: "Preview catalog…"}]
@@ -63,33 +72,36 @@ ColumnLayout {
     function run(action, item) {
         returnItem = item
         host.messageError = false
-        if (action === "scope") host.navigate(5)
-        else if (action === "recovery") host.navigate(4)
+        if (action === "scope") host.visit(5)
+        else if (action === "recovery") host.visit(4)
         else if (action === "catalog") host.previewCatalog(item)
         else if (action === "recheck") host.refresh()
-        else if (action === "browse") host.navigate(0)
-        else if (action === "create") host.navigate(2)
-        else if (action === "import") host.beginShare(true)
+        else if (action === "browse") host.visit(0)
+        else if (action === "create") host.visit(2)
+        else if (action === "import") host.openShare(true, "attach", item)
         else if (action === "profile") host.beginRuntime(false, item)
         else if (action === "library" || action === "link") {
             let empty = (host.inventoryData.library || []).length === 0
-            host.navigate(empty ? 0 : 1)
+            host.visit(empty ? 0 : 1)
             host.message = empty ? "Select a skill, then add it to the catalog or link it." : "Select a skill, then choose Link to environments."
+        } else if (action === "repair") {
+            host.visit(1)
+            host.message = "Select a marked skill. Recheck links restores a missing link; Details shows other problems."
         } else if (action === "native") {
             let empty = (host.inventoryData.library || []).length === 0
-            host.navigate(empty ? 0 : 1)
-            host.message = empty ? "Native on/off works on catalog skills. Select a skill and add it to the catalog first." : "Select a skill, then choose Native activation. Inspect the client version there before you preview."
+            host.visit(empty ? 0 : 1)
+            host.message = empty ? "Native on/off works on catalog skills. Select a skill and add it to the catalog first." : "Select a skill, then choose Native activation and preview. Inspect the client version there only if the preview asks for it."
         }
     }
     function clientName(client) {
         return client.label.toLowerCase() === client.id ? client.label : client.label + "  ·  " + client.id
     }
     function actionLabel(action) {
-        return ({library: "Open Library", link: "Link a skill", native: "Review in Library", profile: "Inspect profile…"})[action] || ""
+        return ({library: "Open Library", link: "Link a skill", repair: "Review links", native: "Review in Library", profile: "Inspect profile…"})[action] || ""
     }
     function leave() {
-        host.navigate(0)
-        host.message = complete ? "Setup is finished. Start new client sessions to check your skills." : "Setup is not finished. Open it from the sidebar when you want to continue."
+        host.visit(0)
+        host.message = complete && host.brokenLinks > 0 ? "The setup steps are done, but some links need attention. Review them in Library." : complete ? "Setup is finished. Start new client sessions to check your skills." : "Setup is not finished. Open it from the sidebar when you want to continue."
     }
     function focusNext() {
         if (!visible) return
@@ -109,13 +121,16 @@ ColumnLayout {
     // Buttons are disabled during a scan and lose focus, so it is returned afterwards.
     function scanned() {
         if (!visible) return
+        // Someone who moved on during the scan keeps their place.
+        let current = view.Window.activeFocusItem
+        if (current && current.visible && current.enabled && current.activeFocusOnTab) { returnItem = null; return }
         if (returnItem && returnItem.visible && returnItem.enabled) returnItem.forceActiveFocus()
         else focusNext()
         returnItem = null
     }
-    function toggle(id) {
+    function toggle(id, open) {
         let next = Object.assign({}, expanded)
-        next[id] = !next[id]
+        next[id] = !open
         expanded = next
     }
     function reveal(item) {
@@ -236,7 +251,7 @@ ColumnLayout {
 
             Rule { theme: view.theme; Layout.fillWidth: true; Layout.topMargin: view.theme.space(view.theme.unit) }
             Label { theme: view.theme; text: "Clients on this computer"; color: view.theme.accent; font.bold: true }
-            Caption { Layout.fillWidth: true; visible: view.clients.length === 0; text: view.host.loaded ? "Client details need a newer backend. The steps above still work." : "Client details appear after a successful scan." }
+            Caption { Layout.fillWidth: true; visible: view.clients.length === 0; objectName: "setupNoDetails"; text: view.unscanned ? "Client details appear after recovery. Choose Inspect recovery in step 2, then recheck." : view.host.loaded ? "Client details need a newer backend. The steps above still work." : "Client details appear after a successful scan." }
             Caption { Layout.fillWidth: true; objectName: "setupNoClients"; visible: view.clients.length > 0 && view.detected.length === 0; text: "None found. Install a client from the list below, then recheck." }
             Repeater {
                 model: view.detected
@@ -257,13 +272,21 @@ ColumnLayout {
                         text: view.clientName(client.modelData)
                         Accessible.description: client.open ? "Details shown" : "Show details"
                         onActiveFocusChanged: view.reveal(this)
-                        onClicked: view.toggle(client.modelData.id)
+                        onClicked: view.toggle(client.modelData.id, client.open)
                     }
                     Caption {
                         Layout.fillWidth: true
                         Layout.leftMargin: view.theme.space(12)
                         visible: !client.open
                         text: client.modelData.features.filter(function(feature) { return feature.state !== "unsupported" }).map(function(feature) { return feature.name + ": " + view.stateNames[feature.state].toLowerCase() }).join("  ·  ")
+                    }
+                    Caption {
+                        objectName: "setupBlocked-" + client.modelData.id
+                        Layout.fillWidth: true
+                        Layout.leftMargin: view.theme.space(12)
+                        visible: client.open && text !== ""
+                        text: view.blockedText
+                        color: view.theme.foreground
                     }
                     Repeater {
                         model: client.open ? client.modelData.features : []
@@ -286,8 +309,8 @@ ColumnLayout {
                                 objectName: "setupFeature-" + client.modelData.id + "-" + feature.modelData.action
                                 visible: feature.modelData.action !== ""
                                 text: view.actionLabel(feature.modelData.action)
-                                hint: enabled || view.host.busy ? "" : "Create the catalog first"
-                                enabled: !view.host.busy && (view.host.canWrite || feature.modelData.action === "profile")
+                                hint: view.blockedText
+                                enabled: !view.host.busy && view.host.canWrite
                                 onActiveFocusChanged: view.reveal(this)
                                 onClicked: view.run(feature.modelData.action, featureAction)
                             }
@@ -301,18 +324,18 @@ ColumnLayout {
                     }
                 }
             }
-            ActionButton { theme: view.theme; objectName: "setupMissing"; Layout.fillWidth: true; Layout.topMargin: view.theme.space(view.theme.unit); flat: true; leftAlign: true; visible: view.missing.length > 0; primary: view.expanded["missing"] === true; text: "Not found  ·  " + view.missing.length; onActiveFocusChanged: view.reveal(this); onClicked: view.toggle("missing") }
+            ActionButton { theme: view.theme; objectName: "setupMissing"; Layout.fillWidth: true; Layout.topMargin: view.theme.space(view.theme.unit); flat: true; leftAlign: true; visible: view.missing.length > 0; primary: view.missingOpen; Accessible.description: view.missingOpen ? "Details shown" : "Show details"; text: "Not found  ·  " + view.missing.length; onActiveFocusChanged: view.reveal(this); onClicked: view.toggle("missing", view.missingOpen) }
             Repeater {
-                model: view.expanded["missing"] === true || view.detected.length === 0 ? view.missing : []
+                model: view.missingOpen ? view.missing : []
                 delegate: Caption {
                     required property var modelData
                     objectName: "setupInstall-" + modelData.id
                     Layout.fillWidth: true
                     Layout.leftMargin: view.theme.space(12)
-                    text: view.clientName(modelData) + (modelData.retained ? " · saved in the catalog but not found" : "") + "\n" + modelData.install
+                    text: view.clientName(modelData) + (modelData.retained ? " · set up before" : "") + "\n" + modelData.install
                 }
             }
-            ActionButton { theme: view.theme; objectName: "setupSeparate"; Layout.fillWidth: true; flat: true; leftAlign: true; visible: view.separate.length > 0; primary: view.expanded["separate"] === true; text: "Managed in their own app  ·  " + view.separate.length; onActiveFocusChanged: view.reveal(this); onClicked: view.toggle("separate") }
+            ActionButton { theme: view.theme; objectName: "setupSeparate"; Layout.fillWidth: true; flat: true; leftAlign: true; visible: view.separate.length > 0; primary: view.expanded["separate"] === true; text: "Managed in their own app  ·  " + view.separate.length; onActiveFocusChanged: view.reveal(this); onClicked: view.toggle("separate", view.expanded["separate"] === true) }
             Caption { Layout.fillWidth: true; Layout.leftMargin: view.theme.space(12); visible: view.expanded["separate"] === true; text: view.separate.map(function(client) { return client.label }).join(", ") + ".\nThese apps have no supported local skill folder. Local links do not reach them, so add skills in the app or account itself." }
 
             Rule { theme: view.theme; Layout.fillWidth: true; Layout.topMargin: view.theme.space(view.theme.unit); visible: menuRow.visible }
@@ -326,7 +349,7 @@ ColumnLayout {
                     Label { theme: view.theme; text: "Application menu"; color: view.theme.accent; font.bold: true }
                     Caption { objectName: "setupMenuEntry"; Layout.fillWidth: true; text: view.host.menuEntry ? view.host.menuEntry.message + (view.host.menuEntry.status === "failed" ? "" : "\n" + view.host.displayPath(view.host.menuEntry.path)) : ""; color: view.host.menuEntry && view.host.menuEntry.status === "failed" ? view.theme.warning : view.theme.muted }
                 }
-                ActionButton { theme: view.theme; objectName: "addMenuEntry"; text: "Add entry"; visible: !!view.host.menuEntry && ["failed", "removed"].indexOf(view.host.menuEntry.status) >= 0; onActiveFocusChanged: view.reveal(this); onClicked: view.host.menuEntry.add() }
+                ActionButton { theme: view.theme; objectName: "addMenuEntry"; text: "Add entry"; visible: !!view.host.menuEntry && ["failed", "removed"].indexOf(view.host.menuEntry.status) >= 0; onActiveFocusChanged: view.reveal(this); onClicked: { view.host.menuEntry.add(); if (!visible) leaveButton.forceActiveFocus() } }
             }
         }
     }

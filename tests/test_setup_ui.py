@@ -1,6 +1,7 @@
 """First-run Setup behavior in the shared QML, offscreen in temporary homes."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -9,11 +10,14 @@ import unittest
 from unittest.mock import patch
 
 import test_v2_desktop as v2
+from omarchy_skills import setup_guide
+from omarchy_skills.common import Context
+from omarchy_skills.environments import detect
 
 if v2.HAS_QT:
-    from PySide6.QtCore import QObject, Property, QTimer, QUrl, Qt, Signal, Slot
+    from PySide6.QtCore import QObject, Property, QByteArray, QTimer, QUrl, Qt, Signal, Slot
     from PySide6.QtGui import QGuiApplication
-    from PySide6.QtQml import QQmlApplicationEngine
+    from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
     from PySide6.QtTest import QTest
     from omarchy_skills import desktop_transport as transport
     from omarchy_skills.desktop import qml_directory
@@ -100,6 +104,22 @@ class SetupTests(unittest.TestCase):
             data["setup"] = {"autoOpen": auto_open, "node": False, "clients": []}
         return {**data, **values}
 
+    def client_inventory(self, version=2, *names, usable=(), broken=(), **values):
+        for name in names:
+            (self.bin / name).write_text("#!/bin/sh\nexit 1\n")
+            (self.bin / name).chmod(0o755)
+        data = self.inventory(version, **values)
+        data["environments"] = detect(Context(self.home, self.home / ".config", self.home / ".local/share"), environ={"PATH": str(self.bin)}).as_dict()
+        for row in data["library"][:1]:
+            row.update(linked_targets=list(usable), link_issues={name: "Link is missing" for name in broken},
+                       link_integrity="needs attention" if broken else "valid")
+        data["setup"] = {**setup_guide.describe(data), "autoOpen": True}
+        return data
+
+    def escape(self):
+        QTest.keyClick(self.window, Qt.Key.Key_Escape)
+        QTest.qWait(40)
+
     def open(self, backend, *, demo=False, menu=None, settle=True):
         engine = QQmlApplicationEngine()
         engine.warnings.connect(lambda warnings: self.diagnostics.extend(item.toString() for item in warnings))
@@ -147,7 +167,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual((content.property("tab"), self.focused()), (6, "setupAction-catalog"))
         self.assertEqual([request["action"] for request in backend.requests], ["list"])
         self.press("setupLeave")
-        self.assertEqual(content.property("tab"), 0)
+        self.assertEqual((content.property("tab"), self.focused()), (0, "skillSearch"))
         content.refresh(False)
         self.settle(backend)
         self.assertEqual(content.property("tab"), 0, "A rescan must not force Setup open again")
@@ -181,6 +201,121 @@ class SetupTests(unittest.TestCase):
         self.assertIsNone(self.item("setupAction-catalog"))
         self.press("setupAction-recovery")
         self.assertEqual(content.property("tab"), 4)
+        self.assertTrue(self.window.activeFocusItem().isVisible())
+
+    def test_recovery_without_a_client_list_does_not_blame_the_backend(self):
+        blocked = {"status": "recoverable", "pending": True, "writes_blocked": True, "write_block_reason": "Recover first", "conflicts": [], "paths": []}
+        content = self.open(Backend(self.inventory(schemaVersion=None, initializationRequired=False, recovery=blocked, environments=None)))
+        content.navigate(6)
+        QTest.qWait(30)
+        self.assertIn("recovery", self.text("setupNoDetails"))
+        self.assertIn("recovery", self.text("setupText-clients"))
+
+    def test_blocked_actions_name_the_reason(self):
+        blocked = {"status": "recoverable", "pending": True, "writes_blocked": True, "write_block_reason": "Recover first", "conflicts": [], "paths": []}
+        cases = {"recovery": (self.client_inventory(2, "codex", recovery=blocked), "recovery"), "migration": (self.client_inventory(1, "codex"), "migration"),
+                 "new": (self.client_inventory(None, "codex"), "catalog")}
+        for name, (inventory, word) in cases.items():
+            with self.subTest(name):
+                content = self.open(Backend(inventory))
+                content.navigate(6)
+                QTest.qWait(30)
+                self.press("setupClient-codex")
+                self.assertIn(word, self.text("setupBlocked-codex"))
+                button = self.item("setupFeature-codex-native")
+                self.assertEqual((button.property("enabled"), button.property("hint")), (False, self.text("setupBlocked-codex")))
+
+    def test_mixed_links_finish_the_step_but_ask_for_attention(self):
+        content = self.open(Backend(self.client_inventory(2, "codex", "claude", usable=["codex"], broken=["claude"])))
+        content.navigate(6)
+        QTest.qWait(30)
+        self.assertEqual(self.text("setupProgress"), "5 of 5 steps done")
+        self.assertIn("1 link needs attention", self.text("setupText-link"))
+        self.press("setupLeave")
+        self.assertIn("need attention", content.property("message"))
+
+    def test_failed_rescan_is_not_shown_as_current(self):
+        backend = Backend(self.client_inventory(2, "codex", usable=["codex"]))
+        content = self.open(backend)
+        content.navigate(6)
+        QTest.qWait(30)
+        self.assertEqual(self.text("setupLeave"), "Finish")
+        backend.error = "Scan failed"
+        self.press("setupRecheck")
+        self.settle(backend)
+        self.assertEqual((self.text("setupProgress"), self.text("setupLeave")), ("3 of 5 steps done", "Continue later"))
+        self.assertIn("last scan failed", self.text("setupText-scope"))
+        backend.error = ""
+        self.press("setupAction-recheck")
+        self.settle(backend)
+        self.assertEqual(self.text("setupProgress"), "5 of 5 steps done")
+
+    def test_rescan_does_not_take_focus_from_someone_who_moved_on(self):
+        backend = Backend(self.client_inventory(2, "codex"))
+        content = self.open(backend)
+        content.navigate(6)
+        QTest.qWait(30)
+        self.press("setupRecheck")
+        self.settle(backend)
+        self.assertEqual(self.focused(), "setupRecheck")
+        content.refresh(False)
+        self.item("setupClient-codex").forceActiveFocus()
+        self.settle(backend)
+        self.assertEqual(self.focused(), "setupClient-codex")
+
+    def test_missing_clients_can_be_collapsed_when_none_is_found(self):
+        self.open(Backend(self.client_inventory(None)))
+        self.assertIsNotNone(self.item("setupInstall-codex"))
+        self.press("setupMissing")
+        self.assertIsNone(self.item("setupInstall-codex"))
+        self.press("setupMissing")
+        self.assertIsNotNone(self.item("setupInstall-codex"))
+
+    def test_focus_moves_to_a_visible_control(self):
+        content = self.open(Backend(self.client_inventory(2, "codex", library=[])), menu=Menu("failed", "Could not add it."))
+        self.press("dismissMenuNotice")
+        self.assertEqual(self.focused(), "skillSearch")
+        self.press("linkFromPath")
+        self.assertEqual(content.property("dialog"), "import")
+        self.escape()
+        self.assertEqual(self.focused(), "linkFromPath")
+        self.press("newSkill")
+        self.assertEqual(self.focused(), "createName")
+        for action, target in (("setupAction-browse", "skillSearch"), ("setupAction-create", "createName"), ("setupAction-scope", None)):
+            content.navigate(6)
+            QTest.qWait(30)
+            self.press(action)
+            self.assertTrue(self.window.activeFocusItem().isVisible(), action)
+            if target:
+                self.assertEqual(self.focused(), target)
+        content.navigate(6)
+        QTest.qWait(30)
+        self.press("setupAction-import")
+        self.escape()
+        self.assertEqual(self.focused(), "setupAction-import")
+
+    def test_unchecked_outline_is_visible_in_both_themes(self):
+        engine = QQmlApplicationEngine()
+        self.engines.append(engine)
+        component = QQmlComponent(engine)
+        component.setData(QByteArray(b"""import QtQuick
+Item { property alias light: theme.light; property color outline: mark.border.color; property color back: theme.background
+    Theme { id: theme }
+    Mark { id: mark; theme: theme } }"""), QUrl.fromLocalFile(str(qml_directory() / "MarkCheck.qml")))
+        item = component.create()
+        self.assertIsNotNone(item, component.errorString())
+        self.kept += [component, item]
+
+        def luminance(color):
+            values = [part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4 for part in (color.redF(), color.greenF(), color.blueF())]
+            return 0.2126 * values[0] + 0.7152 * values[1] + 0.0722 * values[2]
+
+        for light in (True, False):
+            item.setProperty("light", light)
+            outline, back = item.property("outline"), item.property("back")
+            self.assertEqual(outline.alphaF(), 1)
+            high, low = sorted((luminance(outline), luminance(back)), reverse=True)
+            self.assertGreaterEqual((high + 0.05) / (low + 0.05), 3, light)
 
     def test_opt_out_uses_the_backend_and_returns_focus(self):
         backend = Backend(self.inventory())
@@ -219,6 +354,7 @@ class SetupTests(unittest.TestCase):
         self.press("addMenuEntry")
         self.assertEqual(menu.added, 1)
         self.assertIsNone(self.item("addMenuEntry"))
+        self.assertEqual(self.focused(), "setupLeave")
 
     def bridge(self, **options):
         worker = transport.DesktopBackend(**options)
@@ -243,7 +379,8 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.text("setupState-pi-Links"), "Not linked")
         self.assertEqual(self.text("setupState-pi-Active in session"), "Unknown")
         self.assertFalse(self.item("setupFeature-pi-link").property("enabled"))
-        self.assertTrue(self.item("setupFeature-pi-profile").property("enabled"))
+        self.assertFalse(self.item("setupFeature-pi-profile").property("enabled"))
+        self.assertIn("step 2 first", self.text("setupBlocked-pi"))
 
         self.press("setupAction-catalog")
         self.wait(lambda: not backend.busy)
@@ -253,6 +390,13 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(catalog.exists())
         self.assertEqual(self.text("setupProgress"), "3 of 5 steps done")
 
+        self.press("setupAction-import")
+        content.setProperty("importPath", str(source))
+        content.toggleEnvironment("claude")
+        content.submitShare()
+        self.wait(lambda: not backend.busy)
+        self.escape()
+        self.assertEqual(self.focused(), "setupAction-import")
         self.press("setupAction-import")
         content.setProperty("importPath", str(source))
         content.toggleEnvironment("claude")
@@ -280,6 +424,27 @@ class SetupTests(unittest.TestCase):
         self.press("setupFeature-pi-profile")
         self.assertEqual(content.property("dialog"), "runtime-profile")
         self.assertEqual(catalog.read_bytes(), before)
+        self.escape()
+
+        # Someone removes only the link. The saved record must not look like success.
+        (self.home / ".claude/skills/review").unlink()
+        self.press("setupRecheck")
+        self.settle(backend)
+        self.assertEqual((self.text("setupProgress"), self.text("setupLeave")), ("4 of 5 steps done", "Continue later"))
+        self.assertEqual(self.text("setupState-claude-Links"), "Needs attention")
+        self.press("setupFeature-claude-repair")
+        self.assertEqual(content.property("tab"), 1)
+        self.assertIn("Recheck links", content.property("message"))
+        source_id = json.loads(before)["sources"].popitem()[0]
+        content.setProperty("selected", {source_id: True})
+        content.libraryAction("recheck", False)
+        self.wait(lambda: not backend.busy)
+        self.press("applyChanges")
+        self.wait(lambda: not backend.busy and not content.property("preview"))
+        content.navigate(6)
+        QTest.qWait(40)
+        self.assertEqual((self.home / ".claude/skills/review").resolve(), source.resolve())
+        self.assertEqual(self.text("setupProgress"), "5 of 5 steps done")
 
     def test_demo_backend_keeps_browsing_and_adds_no_menu_entry(self):
         content = self.open(self.bridge(demo=True), demo=True)

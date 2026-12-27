@@ -142,7 +142,7 @@ class Bridge:
                         "environmentFingerprint": None, "bindings": [], "deployments": []}
             data["maintenance"] = maintenance.availability(ctx)
             data["runtimeProfiles"] = runtime_policy.availability(ctx, data, demo=self.demo)
-            data["setup"] = {**setup_guide.describe(data), "autoOpen": setup_guide.auto_open(self.base)}
+            data["setup"] = {**setup_guide.describe(data, ctx.scope), "autoOpen": setup_guide.auto_open(self.base)}
             return {**data, "home": str(ctx.home), "scope": ctx.scope,
                     "project": str(ctx.project) if ctx.project else "", "demo": self.demo,
                     "targets": {tool: str(ctx.target(tool)) for tool in TOOLS}}

@@ -41,21 +41,23 @@ To remove it for good, delete the menu entry and keep the record.
 
 ## Setup
 
-**Setup** is available in both hosts, also in sample mode. It opens by itself once per start when all of these are true: the first scan succeeded, no catalog exists, no recovery blocks writes, the scope is user-wide, and you have not started a search or selection. **Open Setup on start** saves your choice in `$XDG_CONFIG_HOME/sync-agent-skills/setup.json`. An unreadable or invalid file counts as no choice.
+**Setup** is available in both hosts, also in sample mode. It opens by itself once per start when all of these are true: the first scan succeeded, no catalog exists, no recovery blocks writes, the scope is user-wide, and you have not started a search or selection. **Open Setup on start** saves your choice in `$XDG_CONFIG_HOME/sync-agent-skills/setup.json`. An unreadable or invalid file counts as no choice, and the app does not overwrite it. Other values in the file and a symlink to it are kept.
 
 Progress comes from the current scan and is not stored. Each client shows these states:
 
 | State | Meaning |
 | --- | --- |
 | Not linked | The client was found, but no catalog skill is assigned to it |
-| Configured | A catalog skill is assigned, or a native setting is saved |
-| Inspect first | Support depends on facts that need the explicit inspection or preview |
+| Configured | A catalog skill is assigned and its last check passed, or a native setting is saved |
+| Check first | Support depends on facts that need the explicit inspection or preview |
 | Missing | The client or a prerequisite was not found |
-| Needs attention | A recorded native setting changed outside the app |
+| Needs attention | An assigned skill is missing or its check failed, or a recorded native setting changed outside the app |
 | Not supported | The app has no inspected control for this client |
 | Unknown | Files cannot show it, such as what a running session loaded |
 
-Setup runs no client and installs nothing. For Pi and OMP, saved profiles need Node, setup-skills 0.3.1 and pi-utils 0.3.3. A configured setup-skills extension or a shared WebUI store can block native On/Off for the same client, so choose the control you want before you install the extension.
+Setup runs no client and installs nothing. The link step counts only usable assignments to clients that were found. A failed scan keeps the last results on screen, but they do not count as current.
+
+For Pi and OMP, saved profiles need Node, `@firstpick/pi-extension-setup-skills` 0.3.1 and `@firstpick/pi-utils` 0.3.3. Install them yourself, run `/skills` in Pi or `/firstpick-skills` in OMP once to create the saved selection, then recheck. **Inspect profile…** needs a current catalog and works only for the default user-wide terminal profile. It is not offered when Setup knows that inspection will refuse, for example because Pi WebUI, T3 Code or a named profile shares the store, or because a variable such as `OMP_PROFILE` is set. A configured setup-skills extension or a shared WebUI store can block native On/Off for the same client, so choose the control you want before you install the extension.
 
 ## Light and dark mode
 

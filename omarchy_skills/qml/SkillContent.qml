@@ -67,20 +67,27 @@ Item {
     // Distinguishes an empty scan from one that never succeeded.
     property bool loaded: false
     property bool loadFailed: false
+    property bool scanning: false
+    // Keeps the previous inventory on screen without presenting it as current.
+    property bool rescanFailed: false
     property bool setupOffered: false
     readonly property var setupGuide: inventoryData.setup || ({})
     readonly property var setupSteps: {
         let library = inventoryData.library || []
         let clients = environments.filter(function(item) { return item.availability === "local" })
-        let linked = library.some(function(row) { return (row.linked_targets || []).length > 0 || (row.bindings || []).some(function(binding) { return binding.exposure !== "detached" }) })
+        let local = clients.map(function(item) { return item.spec.instance_id })
+        // A backend without Setup details reports only verified managed links.
+        let linked = setupGuide.clients ? setupGuide.clients.some(function(client) { return !!client.links && client.links.usable > 0 })
+            : library.some(function(row) { return (row.linked_targets || []).some(function(id) { return local.indexOf(id) >= 0 }) })
         return [
-            {id: "scope", done: loaded},
+            {id: "scope", done: loaded && !rescanFailed},
             {id: "catalog", done: canWrite},
             {id: "clients", done: clients.length > 0},
             {id: "skill", done: canWrite && library.length > 0},
-            {id: "link", done: canWrite && linked}
+            {id: "link", done: canWrite && linked && !rescanFailed}
         ]
     }
+    readonly property int brokenLinks: (setupGuide.clients || []).reduce(function(count, client) { return count + (client.links ? client.links.broken : 0) }, 0)
     readonly property int setupDone: setupSteps.filter(function(step) { return step.done }).length
     readonly property var rows: tab === 1 ? (inventoryData.library || []) : (inventoryData.skills || [])
     readonly property var filtered: rows.filter(function(row) {
@@ -306,6 +313,7 @@ Item {
             project = ""
             sourceRoot = ""
             loaded = false
+            rescanFailed = false
             setupOffered = false
             inventoryData = ({ skills: [], library: [], policy_operations: [], warnings: [] })
         }
@@ -403,6 +411,7 @@ Item {
         preserveNotice = keepMessage === true
         let scan = { action: "list", project: nextProject, sources: nextSource ? [nextSource] : [] }
         if (instances.length) scan.instances = instances
+        scanning = true
         request(scan)
     }
     function refresh(keepMessage) { loadWorkspace(project, sourceRoot, keepMessage) }
@@ -415,6 +424,23 @@ Item {
         dialog = ""
         if (token) backend.send({ action: "cancel" })
         token = ""
+    }
+    // Moves the keyboard focus along when the control that was used disappears.
+    function visit(index) {
+        if (busy || preview) return
+        navigate(index)
+        Qt.callLater(focusView)
+    }
+    function focusView() {
+        if (busy || preview || dialog) return
+        if (tab < 2) searchField.forceActiveFocus()
+        else if (tab === 2) createName.forceActiveFocus()
+        else if (tab === 3) validatePath.forceActiveFocus()
+        else if (tab === 6) setupView.focusNext()
+        else {
+            let next = (tab === 4 ? toolsView : workspaceView).nextItemInFocusChain(true)
+            if (next) next.forceActiveFocus()
+        }
     }
     function pick(row, checked) {
         if (busy) return
@@ -443,7 +469,12 @@ Item {
         catalogOnly = false
         linkOperation = operation || "attach"
         targetEnvironments = []
+        previewReturnFocus = null
         dialog = importing ? "import" : "share"
+    }
+    function openShare(importing, operation, focusItem) {
+        beginShare(importing, operation)
+        if (dialog === "import" || dialog === "share") previewReturnFocus = focusItem
     }
     function toggleEnvironment(id) {
         let next = targetEnvironments.slice()
@@ -464,7 +495,7 @@ Item {
         if (dialog === "import" || tab === 0) {
             let operation = { operation: "register", paths: dialog === "import" ? [importPath.trim()] : selectedRows.map(function(row) { return row.path }) }
             if (!catalogOnly) operation.environmentIds = targetEnvironments.slice()
-            requestPreview(operation)
+            requestPreview(operation, previewReturnFocus)
         } else {
             libraryAction(linkOperation, true)
         }
@@ -478,7 +509,7 @@ Item {
             if (targetEnvironments.length === 0) return
             request.environmentIds = targetEnvironments.slice()
         }
-        requestPreview(request)
+        requestPreview(request, targeted ? previewReturnFocus : null)
     }
     function legacyRemove() {
         requestPreview({ operation: "legacy-remove", names: selectedRows.map(function(row) { return row.name }) })
@@ -525,7 +556,7 @@ Item {
             if (root.dialog === "runtime-profile" || root.dialog === "runtime-recovery") { runtimeEditor.focusPreview(); return }
             if (root.dialog) return
             if (root.previewReturnFocus && root.previewReturnFocus.visible && root.previewReturnFocus.enabled) root.previewReturnFocus.forceActiveFocus()
-            else if (root.tab < 2) searchField.forceActiveFocus()
+            else root.focusView()
         })
     }
     function sampleView(view) {
@@ -570,6 +601,8 @@ Item {
                 root.inventoryData = result
                 root.loaded = true
                 root.loadFailed = false
+                root.scanning = false
+                root.rescanFailed = false
                 root.project = result.project || ""
                 root.sourceRoot = root.requestedSource
                 if (!root.preserveNotice) root.message = "Scan complete. This scan did not change any files."
@@ -621,6 +654,8 @@ Item {
             root.messageError = true
             root.message = error
             if (!root.loaded) root.loadFailed = true
+            else if (root.scanning) root.rescanFailed = true
+            root.scanning = false
             if (root.tab === 6 && root.dialog === "") Qt.callLater(setupView.scanned)
             root.preview = null
             root.token = ""
@@ -659,8 +694,8 @@ Item {
                     }
                     Label { theme: root.theme; text: "SyncAgentSkills"; color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
                     Label { theme: root.theme; Layout.fillWidth: true; Layout.leftMargin: root.theme.space(root.theme.unit); text: root.hostLabel + (root.demo ? "  /  SAMPLE DATA" : ""); color: root.demo ? root.theme.warning : root.theme.muted; font.pixelSize: root.theme.font.caption; elide: Text.ElideRight; wrapMode: Text.NoWrap }
-                    ActionButton { theme: root.theme; text: "Link from path…"; enabled: !root.busy && root.canWrite; onClicked: root.beginShare(true) }
-                    ActionButton { theme: root.theme; text: "New skill"; enabled: !root.busy; primary: root.tab === 2; onClicked: root.navigate(2) }
+                    ActionButton { theme: root.theme; objectName: "linkFromPath"; text: "Link from path…"; enabled: !root.busy && root.canWrite; onClicked: root.openShare(true, "attach", this) }
+                    ActionButton { theme: root.theme; objectName: "newSkill"; text: "New skill"; enabled: !root.busy; primary: root.tab === 2; onClicked: root.visit(2) }
                     ActionButton { theme: root.theme; objectName: "closeWindow"; symbol: true; text: root.theme.closeMark; hint: "Close"; Accessible.name: "Close"; onClicked: root.close() }
                 }
                 Rule { theme: root.theme; Layout.fillWidth: true }
@@ -668,7 +703,7 @@ Item {
                     Layout.fillWidth: true
                     visible: !!root.menuEntry && root.menuEntry.status === "failed" && !root.menuNoticeDismissed && root.tab !== 6
                     Label { theme: root.theme; objectName: "menuNotice"; Layout.fillWidth: true; text: root.menuEntry ? root.menuEntry.message : ""; color: root.theme.warning; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 3; elide: Text.ElideRight }
-                    ActionButton { theme: root.theme; objectName: "dismissMenuNotice"; text: "Dismiss"; onClicked: root.menuNoticeDismissed = true }
+                    ActionButton { theme: root.theme; objectName: "dismissMenuNotice"; text: "Dismiss"; onClicked: { root.menuNoticeDismissed = true; Qt.callLater(root.focusView) } }
                 }
                 StartupBanner { Layout.fillWidth: true; host: root }
                 Field { theme: root.theme;
@@ -706,9 +741,9 @@ Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         Browser { id: browser; anchors.fill: parent; host: root; visible: root.tab < 2 }
-                        Workspace { anchors.fill: parent; host: root; visible: root.tab === 5 }
+                        Workspace { id: workspaceView; anchors.fill: parent; host: root; visible: root.tab === 5 }
                         SetupView { id: setupView; objectName: "setupView"; anchors.fill: parent; host: root; visible: root.tab === 6 }
-                        Tools { anchors.fill: parent; host: root; visible: root.tab === 4 }
+                        Tools { id: toolsView; anchors.fill: parent; host: root; visible: root.tab === 4 }
                         Controls.ScrollView {
                             anchors.fill: parent
                             visible: root.tab === 2
@@ -720,7 +755,7 @@ Item {
                                 Label { theme: root.theme; text: "New skill"; color: root.theme.accent; font.bold: true }
                                 Label { theme: root.theme; Layout.fillWidth: true; text: "Create a new original template at the path below. This does not link it to any tools. Edit its instructions before linking."; color: root.secondaryText }
                                 Label { theme: root.theme; text: "Skill name" }
-                                Field { theme: root.theme; id: createName; Accessible.name: "Skill name"; Layout.fillWidth: true; placeholderText: "release-review"; enabled: !root.busy }
+                                Field { theme: root.theme; id: createName; objectName: "createName"; Accessible.name: "Skill name"; Layout.fillWidth: true; placeholderText: "release-review"; enabled: !root.busy }
                                 Label { theme: root.theme; Layout.fillWidth: true; text: "Use lowercase letters, numbers and single hyphens, up to 64 characters. Start and end with a letter or number."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
                                 Label { theme: root.theme; text: "New directory path" }
                                 Field { theme: root.theme; id: createPath; Accessible.name: "New directory path"; Layout.fillWidth: true; placeholderText: "~/skills/release-review"; enabled: !root.busy }
@@ -731,7 +766,7 @@ Item {
                                     text: "Preview creation"
                                     primary: true
                                     enabled: !root.busy && root.canWrite && createName.text.trim() !== "" && createPath.text.trim() !== "" && createDescription.text.trim() !== ""
-                                    onClicked: root.requestPreview({ operation: "create", name: createName.text.trim(), path: createPath.text.trim(), description: createDescription.text })
+                                    onClicked: root.requestPreview({ operation: "create", name: createName.text.trim(), path: createPath.text.trim(), description: createDescription.text }, this)
                                 }
                             }
                         }
@@ -784,12 +819,12 @@ Item {
                     ActionButton { theme: root.theme; text: "Details…"; visible: root.tab < 2 && root.selectedRows.length === 1; enabled: !root.busy; onClicked: root.showDetails(root.selectedRows[0]) }
                     ActionButton { id: nativeOpener; theme: root.theme; objectName: "nativeActivation"; text: "Native activation…"; visible: root.tab === 1 && root.selectedRows.length > 0; enabled: !root.busy && root.canWrite && root.nativeReady && !root.hasLegacySelection; onClicked: root.beginNative(null, nativeOpener) }
                     ActionButton { theme: root.theme; text: "Recheck links…"; visible: root.tab === 1 && root.selectedRows.length > 0; enabled: !root.busy && root.canWrite && !root.hasLegacySelection; onClicked: root.libraryAction("recheck") }
-                    ActionButton { theme: root.theme; text: "Unlink…"; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.hasLegacySelection; enabled: !root.busy && root.canWrite; onClicked: root.beginShare(false, "detach") }
+                    ActionButton { theme: root.theme; text: "Unlink…"; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.hasLegacySelection; enabled: !root.busy && root.canWrite; onClicked: root.openShare(false, "detach", this) }
                     ActionButton { theme: root.theme; text: "Forget…"; danger: true; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.hasLegacySelection; enabled: !root.busy && root.canWrite; onClicked: root.libraryAction("forget") }
                     ActionButton { theme: root.theme; objectName: "cleanupLegacy"; text: "Legacy cleanup…"; danger: true; visible: root.tab === 1 && root.selectedRows.length > 0 && (root.hasLegacySelection || root.inventoryData.schemaVersion === 1); enabled: !root.busy && (root.canWrite || root.canLegacyWrite); onClicked: root.canLegacyWrite ? root.legacyRemove() : root.libraryAction("legacy-cleanup") }
                     ActionButton { theme: root.theme; text: "Add to catalog…"; visible: root.tab === 0; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0; onClicked: root.registerSelected() }
                     ActionButton { theme: root.theme; text: "Rescan"; visible: root.tab !== 6; enabled: !root.busy; onClicked: root.refresh() }
-                    ActionButton { theme: root.theme; text: root.tab === 1 ? "Link to environments…" : "Link selected…"; visible: root.tab < 2; primary: true; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0 && !root.hasLegacySelection; onClicked: root.beginShare(false) }
+                    ActionButton { theme: root.theme; text: root.tab === 1 ? "Link to environments…" : "Link selected…"; visible: root.tab < 2; primary: true; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0 && !root.hasLegacySelection; onClicked: root.openShare(false, "attach", this) }
                     }
                 }
             }

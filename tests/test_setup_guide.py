@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from omarchy_skills import setup_guide
 from omarchy_skills.common import Context, SkillError
-from omarchy_skills.environments import detect
+from omarchy_skills.environments import Client, InstanceSpec, Mode, detect
 from omarchy_skills.gui import Bridge
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,11 +33,20 @@ class GuideTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\ntouch '{self.ran}'\n")
         path.chmod(0o755)
 
-    def inventory(self, **values):
-        return {"environments": detect(self.ctx, environ={"PATH": str(self.bin)}).as_dict(), **values}
+    def inventory(self, instances=(), environ=None, **values):
+        return {"environments": detect(self.ctx, instances=tuple(instances), environ={"PATH": str(self.bin), **(environ or {})}).as_dict(), **values}
 
-    def features(self, inventory, identity):
-        client = next(item for item in setup_guide.describe(inventory)["clients"] if item["id"] == identity)
+    @staticmethod
+    def row(name="review", **values):
+        return {"name": name, "linked_targets": [], "link_issues": {}, "link_integrity": "valid", "warnings": [], "bindings": [], **values}
+
+    def profile(self, identity="pi", candidates=("pi", "omp"), overrides=(), scope="user", **values):
+        inventory = self.inventory(runtimeProfiles={"candidates": [{"environmentId": item} for item in candidates], "launchOverrides": list(overrides)}, **values)
+        with patch.object(setup_guide.shutil, "which", return_value="/usr/bin/node"):
+            return self.features(inventory, identity, scope)[1]["Saved profile"]
+
+    def features(self, inventory, identity, scope="user"):
+        client = next(item for item in setup_guide.describe(inventory, scope)["clients"] if item["id"] == identity)
         return client, {feature["name"]: feature for feature in client["features"]}
 
     def test_no_clients_gives_install_guidance_and_no_actions(self):
@@ -81,15 +90,110 @@ class GuideTests(unittest.TestCase):
     def test_recorded_links_and_native_settings_change_the_state(self):
         self.client("codex")
         binding = {"source_id": "src_1", "environment_id": "codex", "exposure": "detached"}
-        self.assertEqual(self.features(self.inventory(bindings=[binding]), "codex")[1]["Links"]["state"], "available")
-        links = self.features(self.inventory(bindings=[{**binding, "exposure": "managed"}]), "codex")[1]["Links"]
+        self.assertEqual(self.features(self.inventory(library=[self.row(bindings=[binding])]), "codex")[1]["Links"]["state"], "available")
+        managed = self.row(bindings=[{**binding, "exposure": "managed"}], linked_targets=["codex"])
+        links = self.features(self.inventory(library=[managed]), "codex")[1]["Links"]
         self.assertEqual((links["state"], links["detail"]), ("configured", "1 catalog skill is assigned to this client."))
-        origin = self.features(self.inventory(bindings=[{**binding, "exposure": "origin"}]), "codex")[1]["Links"]
+        origin = self.features(self.inventory(library=[self.row(bindings=[{**binding, "exposure": "origin"}])]), "codex")[1]["Links"]
         self.assertIn("needs no link", origin["detail"])
         for state, configured, expected in (("off", True, "configured"), ("drift", True, "attention"), ("inherit", False, "inspect")):
             cells = [{"environmentId": "codex", "configuredState": state, "configured": configured}]
             native = self.features(self.inventory(nativeActivation={"cells": cells}), "codex")[1]["Native on/off"]
             self.assertEqual(native["state"], expected, state)
+
+    def test_broken_links_need_attention_and_do_not_count(self):
+        self.client("codex")
+        managed = {"environment_id": "codex", "exposure": "managed"}
+        broken = self.row("lint", bindings=[managed], link_issues={"codex": "Link is missing"}, link_integrity="needs attention")
+        good = self.row(bindings=[managed], linked_targets=["codex"])
+        for library, usable, text in (([broken], 0, "1 of 1"), ([good, broken], 1, "1 of 2")):
+            client, features = self.features(self.inventory(library=library), "codex")
+            self.assertEqual(client["links"], {"usable": usable, "broken": 1})
+            self.assertEqual((features["Links"]["state"], features["Links"]["action"]), ("attention", "repair"))
+            self.assertIn(text, features["Links"]["detail"])
+        # A verified link to a client that is gone cannot complete the step.
+        (self.bin / "codex").unlink()
+        client, _ = self.features(self.inventory(library=[good]), "codex")
+        self.assertEqual((client["group"], client["links"]), ("missing", {"usable": 0, "broken": 0}))
+
+    def test_originals_and_borrowed_skills_count_without_a_managed_link(self):
+        self.client("codex")
+        self.client("claude")
+        origin = {"environment_id": "codex", "exposure": "origin"}
+        sibling = {"claude": "Link is missing"}
+        row = self.row(bindings=[origin], link_issues=sibling, link_integrity="needs attention")
+        self.assertEqual(self.features(self.inventory(library=[row]), "codex")[0]["links"], {"usable": 1, "broken": 0})
+        # A failed source check repeats one message for every assignment.
+        row = self.row(bindings=[origin], link_issues=sibling, link_integrity="needs attention", warnings=["Link is missing"])
+        self.assertEqual(self.features(self.inventory(library=[row]), "codex")[0]["links"], {"usable": 0, "broken": 1})
+        root = self.home / ".agents/skills"
+        borrowed = self.row(bindings=[{"environment_id": "codex", "exposure": "borrowed", "root": {"physical": str(root)}}])
+        self.assertEqual(self.features(self.inventory(library=[borrowed]), "codex")[0]["links"], {"usable": 0, "broken": 1})
+        (root / "review").mkdir(parents=True)
+        (root / "review/SKILL.md").write_text("x")
+        self.assertEqual(self.features(self.inventory(library=[borrowed]), "codex")[0]["links"], {"usable": 1, "broken": 0})
+
+    def test_link_action_needs_a_supported_folder_in_this_scope(self):
+        self.client("codex")
+        t3 = InstanceSpec("t3-work", Client.T3, provider_instance="codex", execution_client=Client.CODEX, executable=self.bin / "codex")
+        links = self.features(self.inventory([t3]), "t3-work")[1]["Links"]
+        self.assertEqual((links["state"], links["action"]), ("unsupported", ""))
+        self.assertIn("Link skills to Codex CLI", links["detail"])
+        self.assertEqual(self.features(self.inventory(), "codex", "project")[1]["Links"]["action"], "")
+        project = self.home / "project"
+        project.mkdir()
+        self.ctx = Context(self.home, self.ctx.config, self.ctx.data, project=project)
+        self.assertEqual(self.features(self.inventory(), "codex", "project")[1]["Links"]["action"], "link")
+
+    def test_profile_inspection_is_offered_only_where_it_can_succeed(self):
+        for name in ("pi", "omp"):
+            self.client(name)
+        self.assertEqual(self.profile()["action"], "profile")
+        self.assertIn("/skills", self.profile()["detail"])
+        self.assertIn("/firstpick-skills", self.profile("omp")["detail"])
+        named = InstanceSpec("pi-work", Client.PI, profile="work")
+        rpc = InstanceSpec("pi-rpc", Client.PI, mode=Mode.RPC)
+        store = InstanceSpec("pi-store", Client.PI, policy_store=self.home / "other.json")
+        t3 = InstanceSpec("t3-work", Client.T3, provider_instance="pi", execution_client=Client.PI)
+        cases = {
+            "project": (self.profile(scope="project"), "Switch to user-wide"),
+            "webui": (self.profile(candidates=("pi", "omp", "pi-webui")), "Pi WebUI"),
+            "t3": (self.profile(instances=[t3]), "T3 Code (t3-work)"),
+            "named sibling": (self.profile(instances=[named]), "Pi (pi-work)"),
+            "named": (self.profile("pi-work", ("pi", "pi-work"), instances=[named]), "default local terminal profile"),
+            "mode": (self.profile("pi-rpc", ("pi", "pi-rpc"), instances=[rpc]), "default local terminal profile"),
+            "store": (self.profile("pi-store", ("pi", "pi-store"), instances=[store]), "default local terminal profile"),
+            "omp profile": (self.profile("omp", environ={"OMP_PROFILE": "work"}), "default local terminal profile"),
+            "override": (self.profile(overrides=["OMP_PROFILE"]), "OMP_PROFILE"),
+        }
+        for name, (feature, text) in cases.items():
+            with self.subTest(name):
+                self.assertEqual((feature["state"], feature["action"]), ("unsupported", ""))
+                self.assertIn(text, feature["detail"])
+        self.assertEqual(self.profile(instances=[store])["action"], "profile", "Another store has no shared consumers")
+
+    def test_launch_overrides_come_from_the_running_process(self):
+        with patch.dict(os.environ, {"OMP_PROFILE": "work"}):
+            profiles = Bridge(self.ctx).handle({"action": "list"})["runtimeProfiles"]
+        self.assertIn("OMP_PROFILE", profiles["launchOverrides"])
+
+    def test_symlinked_folders_name_their_other_readers(self):
+        for name in ("claude", "codex"):
+            self.client(name)
+        (self.home / ".agents/skills").mkdir(parents=True)
+        (self.home / ".claude").mkdir()
+        self.assertNotIn("Codex CLI (codex)", self.features(self.inventory(), "claude")[0]["shared"])
+        (self.home / ".claude/skills").symlink_to(self.home / ".agents/skills")
+        self.assertIn("Codex CLI (codex)", self.features(self.inventory(), "claude")[0]["shared"])
+
+    def test_retained_profiles_get_guidance_that_fits_them(self):
+        instances = [InstanceSpec("t3-work", Client.T3, provider_instance="codex", execution_client=Client.CODEX),
+                     InstanceSpec("codex-far", Client.CODEX, host="lab"),
+                     InstanceSpec("codex-own", Client.CODEX, executable=self.home / "own/codex")]
+        for identity, text in (("t3-work", "runs Codex CLI"), ("codex-far", "another computer (lab)"), ("codex-own", str(self.home / "own/codex"))):
+            install = self.features(self.inventory(instances), identity)[0]["install"]
+            self.assertIn(text, install)
+            self.assertNotIn("PATH", install)
 
     def test_account_apps_are_separate_and_offer_no_action(self):
         separate = [item for item in setup_guide.describe(self.inventory())["clients"] if item["group"] == "separate"]
@@ -120,6 +224,21 @@ class GuideTests(unittest.TestCase):
         setup_guide.save_auto_open(self.ctx, False)
         self.assertTrue(path.is_symlink())
         self.assertEqual(json.loads(target.read_text()), {"autoOpen": False})
+
+    def test_preference_keeps_other_values_and_refuses_unrelated_files(self):
+        path = self.ctx.config / "sync-agent-skills/setup.json"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"other": [1], "autoOpen": true}')
+        path.chmod(0o640)
+        setup_guide.save_auto_open(self.ctx, False)
+        self.assertEqual(json.loads(path.read_text()), {"other": [1], "autoOpen": False})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        for content in (b"my notes", b"[1]", b"\xff"):
+            path.write_bytes(content)
+            with self.assertRaisesRegex(SkillError, "was not saved"):
+                setup_guide.save_auto_open(self.ctx, True)
+            self.assertEqual(path.read_bytes(), content)
+        self.assertEqual([item.name for item in path.parent.iterdir()], ["setup.json"])
 
     def test_listing_reports_setup_and_writes_nothing(self):
         bridge = Bridge(self.ctx)

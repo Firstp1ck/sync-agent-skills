@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shutil
 import tempfile
 
+from .catalog import LINK_CLIENTS, spec_from_dict
 from .common import SkillError
 from .environments import _BINARIES, Client
 from .native_qualification import PACKAGES
+from .runtime_policy import default_launch
 
 LABELS = {
     "pi": "Pi", "omp": "OMP", "codex": "Codex CLI", "chatgpt-local": "ChatGPT desktop", "chatgpt-account": "ChatGPT account",
@@ -21,23 +24,78 @@ LABELS = {
     "antigravity-ide": "Antigravity IDE", "cursor": "Cursor", "opencode": "OpenCode", "t3": "T3 Code",
 }
 PROFILE_CLIENTS = ("pi", "omp")
+MAX_PREFERENCE = 64 * 1024
 
 
 def _feature(name, state, detail, action=""):
     return {"name": name, "state": state, "detail": detail, "action": action}
 
 
-def _links(item, bindings):
+def _name(item):
+    client = item["spec"]["client"]
+    return f"{LABELS.get(client, client)} ({item['spec']['instance_id']})"
+
+
+def _usable(row, binding, identity):
+    """Whether Library's checks, or the entry itself, support this assignment."""
+    issues = row.get("link_issues") or {}
+    if identity in issues:
+        return False
+    if identity in (row.get("linked_targets") or []):
+        return True
+    if binding is None or binding["exposure"] == "managed":
+        return False
+    # Entries without a managed link have no issue of their own. A failed source
+    # check repeats its message in `warnings`; a broken sibling link does not.
+    if row.get("link_integrity") == "needs attention" and set(issues.values()) <= set(row.get("warnings") or []):
+        return False
+    if binding["exposure"] == "origin":
+        return True
+    try:
+        return (Path(binding["root"]["physical"]) / row["name"] / "SKILL.md").is_file()
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def _assignments(library, identity):
+    """Return the usable and broken assignments and whether one is an original."""
+    usable = broken = 0
+    origin = False
+    for row in library:
+        binding = next((value for value in row.get("bindings") or []
+                        if value["environment_id"] == identity and value["exposure"] != "detached"), None)
+        if binding is None and identity not in (row.get("linked_targets") or []) and identity not in (row.get("link_issues") or {}):
+            continue
+        if _usable(row, binding, identity):
+            usable += 1
+            origin = origin or binding is not None and binding["exposure"] == "origin"
+        else:
+            broken += 1
+    return usable, broken, origin
+
+
+def _links(item, assignments, scope):
+    usable, broken, origin = assignments
     if item["availability"] in ("cloud", "manual"):
         return _feature("Links", "unsupported", "This app has no supported local skill folder. Manage its skills in the app itself.")
-    if bindings:
-        count = len({binding["source_id"] for binding in bindings})
-        detail = f"{count} catalog {'skill is' if count == 1 else 'skills are'} assigned to this client."
-        if any(binding["exposure"] == "origin" for binding in bindings):
-            detail += " A skill that is already in its folder needs no link."
-        return _feature("Links", "configured", detail, "library")
     if item["availability"] != "local":
         return _feature("Links", "missing", "The client was not found. Install it before you link skills to it.")
+    if broken:
+        detail = f"{broken} of {usable + broken} assigned skills cannot be used here. Select each marked skill in Library. Recheck links restores a missing link; Details shows other problems."
+        return _feature("Links", "attention", detail, "repair")
+    if usable:
+        detail = f"{usable} catalog {'skill is' if usable == 1 else 'skills are'} assigned to this client."
+        if origin:
+            detail += " A skill that is already in its folder needs no link."
+        return _feature("Links", "configured", detail, "library")
+    # The same choice as catalog._candidate, which decides again in the preview.
+    destination = next((root for root in item["roots"] if root["destination_candidate"] and root["scope"] == scope), None)
+    if item["spec"]["client"] not in LINK_CLIENTS or destination is None:
+        engine = item["spec"].get("execution_client")
+        step = f"Link skills to {LABELS.get(engine, engine)} instead, then check them in a new session." if engine else "Manage its skills in the client itself, or change the scope."
+        return _feature("Links", "unsupported", "SyncAgentSkills has no supported link folder for this client in this scope. " + step)
+    if destination["evidence"]["error"]:
+        return _feature("Links", "attention", f"The skill folder cannot be read: {destination['evidence']['path']}. Check its permissions, then recheck.")
     return _feature("Links", "available", "No catalog skill is linked yet.", "link")
 
 
@@ -53,31 +111,63 @@ def _native(item, cells):
         return _feature("Native on/off", "configured", "A native setting is saved. Running sessions may not use it yet.", "native")
     version = PACKAGES[client][1]
     release = f"Only release {version} is qualified." if version else "The preview checks the installed release."
-    detail = f"{release} Inspect the version in Library, then preview. The preview refuses other releases and extra policy layers."
+    detail = f"{release} Preview the change in Library. The preview reads the installed package and tells you if it also needs a version inspection. It refuses other releases and extra policy layers."
     if client in PROFILE_CLIENTS:
         detail += " Configured packages or extensions, including setup-skills, and a shared WebUI store also block it."
     return _feature("Native on/off", "inspect", detail, "native")
 
 
-def _profile(item, candidates, node):
+def _default(item):
+    return default_launch(spec_from_dict(item["spec"]), item["profile"])
+
+
+def _profile_blockers(item, entries, candidates):
+    """Name known consumers of the same saved-profile store that inspection always refuses."""
+    store = item["runtime"]["store"]["physical"]
+    names = [_name(other) for other in entries
+             if other is not item and other["configured"] and other.get("runtime") and other["runtime"]["store"]["physical"] == store
+             and (other["availability"] != "local" or not _default(other))]
+    return names + (["Pi WebUI"] if "pi-webui" in candidates else [])
+
+
+def _profile(item, entries, candidates, overrides, node, scope):
     client = item["spec"]["client"]
     if client not in PROFILE_CLIENTS:
         return _feature("Saved profile", "unsupported", "Saved profiles exist only for Pi and OMP.")
-    needs = "Needs Node, setup-skills 0.3.1 and pi-utils 0.3.3, which you install and configure yourself."
+    command = "/skills" if client == "pi" else "/firstpick-skills"
+    if scope != "user":
+        return _feature("Saved profile", "unsupported", "Saved profiles are user-wide. Switch to user-wide in Scope & sources to inspect one.")
+    needs = (f"Install these yourself: Node, @firstpick/pi-extension-setup-skills 0.3.1 and, in the same installation, @firstpick/pi-utils 0.3.3. "
+             f"Configure the extension in {LABELS[client]}, run {command} there once to create the saved selection, then recheck.")
     if item["availability"] != "local":
         return _feature("Saved profile", "missing", "The client was not found. " + needs)
+    manual = f"Use {command} in {LABELS[client]} to choose skills."
+    if overrides:
+        return _feature("Saved profile", "unsupported", f"This app was started with a custom setting: {', '.join(overrides)}. Start it without that setting to inspect the default profile. " + manual)
+    if item["spec"]["instance_id"] not in candidates or not _default(item):
+        return _feature("Saved profile", "unsupported", "Only the default local terminal profile is supported, without custom paths, modes or a custom store. " + manual)
+    blockers = _profile_blockers(item, entries, candidates)
+    if blockers:
+        return _feature("Saved profile", "unsupported", f"The saved profile is shared with {', '.join(blockers)}, which is missing or not supported here. {manual}")
     if not node:
         return _feature("Saved profile", "missing", "Node was not found in the system path. " + needs)
-    if item["spec"]["instance_id"] not in candidates:
-        return _feature("Saved profile", "unsupported", "This client profile is not a supported context for saved profiles.")
-    return _feature("Saved profile", "inspect", needs + " Node was found. Inspect the profile to check the rest. A saved profile affects every project that uses its store.", "profile")
+    return _feature("Saved profile", "inspect", "Node was found. " + needs + " Inspect the profile to check the rest. A saved profile affects every project that uses its store.", "profile")
 
 
-def _install(client):
+def _install(item):
+    spec = item["spec"]
+    client = spec["client"]
+    if spec["host"] != "local":
+        return f"This profile belongs to another computer ({spec['host']}), which is not checked from here. Open SyncAgentSkills there."
+    if spec["execution_client"]:
+        engine = LABELS.get(spec["execution_client"], spec["execution_client"])
+        return f"{LABELS[client]} has no command to look for, so check this profile in {LABELS[client]} yourself. It runs {engine}: link skills to {engine}, then start a new {LABELS[client]} session."
+    if spec["executable"]:
+        return f"This profile uses its own program: {spec['executable']}. It is missing or cannot be run. Restore it yourself, then recheck."
     command = next(iter(_BINARIES.get(Client(client), ())), None)
     package = PACKAGES.get(client)
     if command is None:
-        return ""
+        return f"Install {LABELS[client]} yourself, then recheck."
     text = f"Install {LABELS[client]} yourself, make sure the {command} command is in PATH, then recheck."
     if package:
         text += f" npm package: {package[0]}"
@@ -88,19 +178,20 @@ def _install(client):
 def _shared(item, configured):
     """Name configured clients that read the same skill folder."""
     def roots(value):
-        return {root["evidence"]["path"] for root in value.get("roots", [])}
+        # A symlinked folder has another path but the same readers.
+        return {root["evidence"]["physical"] or root["evidence"]["path"] for root in value.get("roots", [])}
 
     own = roots(item)
-    return sorted(LABELS.get(other["spec"]["client"], other["spec"]["client"]) + f" ({other['spec']['instance_id']})"
-                  for other in configured if other is not item and own & roots(other))
+    return sorted(_name(other) for other in configured if other is not item and own & roots(other))
 
 
-def describe(inventory: dict) -> dict:
+def describe(inventory: dict, scope: str = "user") -> dict:
     """Return client facts with states missing, available, configured, unsupported, inspect, attention or unknown."""
     entries = (inventory.get("environments") or {}).get("environments", [])
-    bindings = [binding for binding in inventory.get("bindings", []) if binding.get("exposure") != "detached"]
+    library = inventory.get("library") or []
     cells = (inventory.get("nativeActivation") or {}).get("cells", [])
-    candidates = {value["environmentId"] for value in (inventory.get("runtimeProfiles") or {}).get("candidates", [])}
+    profiles = inventory.get("runtimeProfiles") or {}
+    candidates = {value["environmentId"] for value in profiles.get("candidates", [])}
     # Saved profiles look Node up on this same fixed path, not in the user's PATH.
     node = shutil.which("node", path=os.defpath) is not None
     configured = [item for item in entries if item["configured"] and item["availability"] == "local"]
@@ -108,16 +199,18 @@ def describe(inventory: dict) -> dict:
     for item in entries:
         identity, client = item["spec"]["instance_id"], item["spec"]["client"]
         local = item["availability"] == "local"
+        assignments = _assignments(library, identity)
         group = "detected" if local else "separate" if item["availability"] in ("cloud", "manual") else "missing"
         clients.append({
             "id": identity, "client": client, "label": LABELS.get(client, client), "group": group,
             "retained": item["configured"] and not local,
-            "install": "" if local or item["availability"] == "cloud" else _install(client) if group == "missing" else "",
+            "install": _install(item) if group == "missing" else "",
+            "links": {"usable": assignments[0] if local else 0, "broken": assignments[1] if local else 0},
             "shared": _shared(item, configured) if local else [],
             "features": [
-                _links(item, [value for value in bindings if value["environment_id"] == identity]),
+                _links(item, assignments, scope),
                 _native(item, [value for value in cells if value["environmentId"] == identity]),
-                _profile(item, candidates, node),
+                _profile(item, entries, candidates, profiles.get("launchOverrides") or [], node, scope),
                 _feature("Active in session", "unknown" if group != "missing" else "missing",
                          "Files cannot show what a session loaded. Start a new session and check its skill list."
                          if group != "missing" else "The client was not found."),
@@ -130,13 +223,27 @@ def _preference(ctx):
     return ctx.config / "sync-agent-skills" / "setup.json"
 
 
+def _saved(path):
+    """Return the saved preferences, or raise when the file holds anything else."""
+    if not os.path.lexists(path):
+        return {}
+    if not path.is_file():
+        raise ValueError("not a file")
+    with path.open("rb") as stream:
+        content = stream.read(MAX_PREFERENCE + 1)
+    if len(content) > MAX_PREFERENCE:
+        raise ValueError("too large")
+    value = json.loads(content) if content.strip() else {}
+    if not isinstance(value, dict):
+        raise ValueError("not an object")
+    return value
+
+
 def auto_open(ctx) -> bool:
     try:
-        with _preference(ctx).open("rb") as stream:
-            value = json.loads(stream.read(4096))
+        return _saved(_preference(ctx)).get("autoOpen") is not False
     except (OSError, ValueError, RecursionError):
         return True
-    return not (isinstance(value, dict) and value.get("autoOpen") is False)
 
 
 def save_auto_open(ctx, value) -> dict:
@@ -145,12 +252,18 @@ def save_auto_open(ctx, value) -> dict:
         raise SkillError("Invalid setup preference")
     # Resolving keeps a preference file that the user manages through a symlink.
     path = _preference(ctx).resolve(strict=False)
+    try:
+        saved = _saved(path)
+        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SkillError(f"The start choice was not saved, because {path} does not hold readable Setup preferences. Move or repair that file, then try again.") from exc
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".setup-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump({"autoOpen": value}, stream)
+            json.dump({**saved, "autoOpen": value}, stream)
             stream.write("\n")
+            os.fchmod(stream.fileno(), mode)
         os.replace(name, path)
     except BaseException:
         os.unlink(name)

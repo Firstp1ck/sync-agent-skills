@@ -5,6 +5,7 @@ replaces, repairs or removes an existing entry.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 import os
 import sys
 import sysconfig
@@ -156,8 +157,11 @@ def register(*, force=False, environ=None, home: Path | None = None, argv0: str 
         return Result("failed", str(path or ""), f"Could not add the menu entry{where}: {reason}. The app still works. Fix the cause, then add the entry from Setup.")
     message = "SyncAgentSkills was added to your application menu."
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{path}\n", encoding="utf-8")
+        # Only its existence counts. An existing name may be a link to a file the user owns.
+        if not os.path.lexists(marker):
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            with suppress(FileExistsError), marker.open("x", encoding="utf-8") as stream:
+                stream.write(f"{path}\n")
     except OSError as exc:
         message += f" Its record could not be saved ({exc.strerror}), so a deleted entry will be added again on the next start."
     return Result("created", str(path), message)

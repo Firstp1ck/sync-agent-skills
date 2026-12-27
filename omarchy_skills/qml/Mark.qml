@@ -11,7 +11,7 @@ Rectangle {
     implicitHeight: theme.space(20)
     radius: theme.cornerRadius
     color: checked ? theme.selectedFillFor(theme.foreground, theme.accent) : "transparent"
-    border.color: invalid ? theme.urgent : focused || checked ? theme.accent : theme.border
+    border.color: invalid ? theme.urgent : focused || checked ? theme.accent : theme.muted
     Text {
         anchors.centerIn: parent
         visible: mark.checked
