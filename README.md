@@ -9,7 +9,7 @@ Discover local Agent Skills, share unchanged originals across coding environment
 
 ## Main Window
 
-![SyncAgentSkills with sidebar navigation and a wide list of sample skills](preview.png)
+![Five sample skills from Pi in the All skills view](preview.png)
 
 Standalone desktop app with isolated sample skills. The Omarchy panel uses the same shared views.
 
@@ -81,11 +81,13 @@ The Omarchy panel needs no menu entry. The app uses standard harness paths and d
 
 ## First run
 
-A new user starts in **Setup**. It shows five steps, what is already done, and the next action:
+![Setup after the first scan with five detected clients and a catalog ready for preview](images/setup.png)
+
+On a fresh start, **Setup** shows which of the five steps are complete and what to do next.
 
 1. Check the scope and the folders to scan.
-2. Preview and approve the skill catalog. Nothing is created before you approve it.
-3. Check which coding clients were found. For a missing client, Setup names the command and package. Install it yourself, then choose **Recheck**.
+2. Review the preview and approve creation of the skill catalog.
+3. Check which coding clients were found. For a missing client, follow the manual installation guidance and choose **Recheck**.
 4. Add your first skill to the catalog.
 5. Link it to a client.
 
