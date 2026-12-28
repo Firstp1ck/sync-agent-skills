@@ -17,8 +17,10 @@ _MAX_POLICY_BYTES = 64 * 1024
 _MAX_LABEL = 240
 _VARIABLE_CONTEXT = 160
 _HOME = r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+)/"
+_DIRECTORY_KEYS = r"(?:XDG_(?:CONFIG|DATA|CACHE|STATE)_HOME|CODEX_HOME|PI_CODING_AGENT_DIR|CLAUDE_CONFIG_DIR)"
 _REFERENCE = re.compile(
-    rf"(?P<quoted>(?P<quote>[`'\"]){_HOME}[^`'\"\n]{{0,1024}}(?P=quote))"
+    rf"(?P<default>\$\{{(?P<key>{_DIRECTORY_KEYS}):-(?:\$HOME|\$\{{HOME\}})(?P<base>/[\w./-]*)\}}(?P<tail>/[^\s`'\"),;|]*)?)(?=$|[\s`'\"),;|])"
+    rf"|(?P<quoted>(?P<quote>[`'\"]){_HOME}[^`'\"\n]{{0,1024}}(?P=quote))"
     rf"|(?P<path>{_HOME}[^\s`'\"),;]+)"
     r"|(?P<env>\$\{?(?:CLAUDE|PI|CODEX)_\w+\}?)"
     r"|\b(?P<tool>(?:hyprwiki|archwiki|repo_explorer)_\w+|questionnaire)\b"
@@ -106,30 +108,54 @@ def codex_note(tree: dict) -> Check:
 
 
 def _path_note(label: str, home: Path) -> Check:
-    unchecked = Check("Unchecked", label, {"Unchecked": label}, True)
-    inaccessible = Check("Inaccessible", label, {"Inaccessible here": label}, True)
-    path = Path(label) if label.startswith("/") else home / label.split("/", 1)[1]
-    if not path.is_relative_to(home) or ".." in path.parts or any(c in str(path) for c in "*?$[]{}<>|"):
-        return unchecked
+    prefix, _, relative = label.partition("/")
+    root = home
+    if label.startswith("/"):
+        root = Path("/")
+    elif prefix.startswith("${") and prefix != "${HOME}":
+        # Only simple, recognized directory defaults can produce this prefix.
+        root = Path(os.environ.get(prefix[2:-1], ""))
+    parts = Path(relative).parts
+    boundary = next((i for i, part in enumerate(parts) if any(c in part for c in "*?$[]{}<>|")), len(parts))
+    template = boundary < len(parts)
+    path = root.joinpath(*parts[:boundary])
+    outside = Check("Outside home", label, {"Outside home": label}, True)
+    if not path.is_relative_to(home) or ".." in path.parts or ".." in parts:
+        return outside
     try:
-        if not path.resolve().is_relative_to(home):
-            return unchecked
-        mode = path.stat().st_mode
-        folder = stat.S_ISDIR(mode)
-        if label.endswith("/") and not folder:
+        # Stop at an external link before consulting any name beneath it.
+        # Only the named directory itself can be checked across this boundary.
+        linked = False
+        current = home
+        for part in path.relative_to(home).parts:
+            current /= part
+            if current.is_symlink() and not current.resolve(strict=True).is_relative_to(home):
+                if template or current != path or current.lstat().st_uid != os.getuid():
+                    return outside
+                linked = True
+        info = path.stat()
+        folder = stat.S_ISDIR(info.st_mode)
+        if linked and (not folder or info.st_uid != os.getuid()):
+            return outside
+        if (template or label.endswith("/")) and not folder:
             return Check("Wrong type", label, {"Expected a folder": label}, True)
-        if not folder and not stat.S_ISREG(mode):
-            return unchecked
+        if not folder and not stat.S_ISREG(info.st_mode):
+            return Check("Special file", label, {"Special file": label}, True)
         if not os.access(path, os.R_OK | (os.X_OK if folder else 0)):
-            return inaccessible
-        return Check("Available", path.name + ("/" if folder else ""),
-                     {"Available here": ("Folder " if folder else "File ") + label})
+            raise PermissionError
+        if template:
+            return Check("Base found", label, {"Base folder found": label})
+        kind = "Linked folder" if linked else "Folder" if folder else "File"
+        name = label.rstrip("/").rsplit("/", 1)[-1]
+        return Check("Available", name + ("/" if folder else ""), {"Available here": f"{kind} {label}"})
     except (FileNotFoundError, NotADirectoryError):
+        if template:
+            return Check("Base missing", label, {"Base folder missing": label}, True)
         return Check("Missing", label, {"Missing here": label}, True)
     except PermissionError:
-        return inaccessible
+        return Check("Inaccessible", label, {"Inaccessible here": label}, True)
     except (OSError, ValueError, RuntimeError):
-        return unchecked
+        return Check("Path error", label, {"Cannot resolve path": label}, True)
 
 
 def _indirect_expansions(text: str) -> set[int]:
@@ -171,6 +197,12 @@ def _indirect_expansions(text: str) -> set[int]:
 
 def _variable_use(match: re.Match, indirect: set[int]) -> tuple[str, str | None]:
     """Classify explicit instructions only. Never expand or display a shell word."""
+    if match.lastgroup == "default":
+        if match.start() in indirect:
+            return "Unknown", None
+        if os.environ.get(match["key"]):
+            return "Configured", None
+        return "Using default", "~" + match["base"]
     token = match[0]
     name = token.strip("${}")
     before = match.string[max(0, match.start() - _VARIABLE_CONTEXT):match.start()]
@@ -248,23 +280,40 @@ def _combine_defaults(notes: list[Check | _Variable], home: Path) -> list[Check]
     return result
 
 
-def reference_notes(text: str, home: Path | None) -> list[Check]:
+def has_references(text: str) -> bool:
+    return _REFERENCE.search(text) is not None
+
+
+def _references(text: str):
+    for match in _REFERENCE.finditer(text):
+        kind = match.lastgroup
+        label = match.group(kind)
+        if kind == "default":
+            variable = "${" + match["key"] + "}"
+            yield "env", variable, match
+            root = variable if os.environ.get(match["key"]) else "~" + match["base"]
+            yield "path", root + (match["tail"] or ""), match
+        else:
+            yield kind, label, match
+
+
+def reference_notes(text: str, home: Path) -> list[Check]:
     """Check references only for selected sources. Never run commands or show variable values."""
     notes = []
     seen = set()
     variables: dict[str, _Variable] = {}
     indirect = None
     truncated = False
-    for match in _REFERENCE.finditer(text):
-        kind = match.lastgroup
-        label = match.group(kind)
+    for kind, label, match in _references(text):
         if kind == "quoted":
             label = label[1:-1]
         elif kind == "path":
+            if match.lastgroup == "default" and indirect is not None and match.start() in indirect:
+                continue
             label = label.removesuffix(":")
             if not label.endswith(".."):
                 label = label.removesuffix(".")
-        elif kind == "env" and home is not None:
+        elif kind == "env":
             if label.startswith("${") and not label.endswith("}"):
                 label += "}"
             name = label.strip("${}")
@@ -286,12 +335,17 @@ def reference_notes(text: str, home: Path | None) -> list[Check]:
         if len(label) > _MAX_LABEL or clean(label) != label:
             # Keep abbreviated menu entries distinct even for identical basenames.
             suffix = "… " + digest({"reference": label})[:12]
-            label = clean(label[:_MAX_LABEL - len(suffix)]) + suffix
-            check = Check("Unchecked", label, {"Unchecked": label}, True)
+            short = clean(label[:_MAX_LABEL - len(suffix)]) + suffix
+            if clean(label) != label:
+                check = Check("Invalid text", short, {"Nonprinting characters": short}, True)
+            elif kind in ("path", "quoted") and len(label) <= 4096:
+                full = _path_note(label, home)
+                check = replace(full, value=short, rows={key: short for key in full.rows})
+            else:
+                check = Check("Too long", short, {"Reference too long": short}, True)
+            label = short
         elif kind == "tool":
             check = Check("Unverified", label, {"Client tool unverified": label}, True)
-        elif home is None:
-            check = Check("Unchecked", label, {"Unchecked": label}, True)
         elif kind == "env":
             if indirect is None:
                 indirect = _indirect_expansions(text)
@@ -309,5 +363,5 @@ def reference_notes(text: str, home: Path | None) -> list[Check]:
         notes = _combine_defaults(notes, home)
     if truncated:
         more = f"See SKILL.md for more references beyond the first {_MAX_REFERENCES}."
-        notes.append(Check("Unchecked", "Additional references", {"Unchecked": more}, True))
+        notes.append(Check("Check limit", "Additional references", {"Check limit": more}, True))
     return notes

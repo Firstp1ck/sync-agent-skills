@@ -468,6 +468,7 @@ Item {
         if (busy || preview) return
         detailRow = row
         dialog = "details"
+        if (row.referencesPending) request({action: "references", path: row.path || row.source})
     }
     function beginShare(importing, operation) {
         if (busy || (!importing && selectedRows.length === 0)) return
@@ -650,6 +651,10 @@ Item {
                 root.refresh(true)
             } else if (result.cancelled) {
                 root.restoreDialogFocus()
+            } else if (result.referenceNotes) {
+                if (root.dialog === "details")
+                    root.detailRow = Object.assign({}, root.detailRow, {referencesPending: false,
+                        warnings: (root.detailRow.warnings || []).concat(result.referenceNotes)})
             } else if (result.validation) {
                 root.validationResult = result.validation
                 root.messageError = result.validation.errors.length > 0
@@ -922,7 +927,8 @@ Item {
                             Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.displayPath(root.detailRow.path || root.detailRow.source) : ""; color: root.theme.accent }
                             Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? (root.detailRow.tools ? "Found for: " + (root.detailRow.tools.join(", ") || "no tool locations") : (root.detailRow.mode === "copy" ? "Legacy copies for: " : "Recorded target bindings for: ") + ((root.detailRow.owned_targets || []).join(", ") || "none")) : ""; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.errors ? root.detailRow.errors.join("\n\n") : ""; color: root.theme.urgent }
-                            Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.warnings ? root.detailRow.warnings.join("\n\n") : ""; color: root.secondaryText }
+                            Label { theme: root.theme; objectName: "detailNotes"; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.warnings ? root.detailRow.warnings.join("\n\n") : ""; color: root.secondaryText }
+                            Label { theme: root.theme; Layout.fillWidth: true; visible: root.busy && !!root.detailRow && !!root.detailRow.referencesPending; text: "Checking references…"; color: root.secondaryText }
                             Label { theme: root.theme; objectName: "detailIssues"; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow ? root.assignmentIssueText(root.detailRow) : ""; color: root.theme.urgent }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1 && root.inventoryData.schemaVersion === 2; text: root.detailRow ? "Source ID: " + (root.detailRow.source_id || root.detailRow.id || "unknown") : ""; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? "Environment bindings:\n" + root.bindingText(root.detailRow) : ""; color: root.secondaryText }

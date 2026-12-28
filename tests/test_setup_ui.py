@@ -164,6 +164,22 @@ class SetupTests(unittest.TestCase):
         item = self.window.activeFocusItem()
         return item.objectName() if item else ""
 
+    def test_details_recheck_references_without_losing_skill_warnings(self):
+        inventory = self.inventory(2, auto_open=False)
+        row = inventory["skills"][0]
+        row.update(referencesPending=True, warnings=["Original note"])
+        backend = Backend(inventory)
+        content = self.open(backend)
+        self.assertEqual([r["action"] for r in backend.requests], ["list"])
+        for note in ("Base folder found · ~/jobs/<id>/", "Base folder missing · ~/jobs/<id>/"):
+            content.showDetails(content.property("inventoryData")["skills"][0])
+            self.assertEqual(backend.requests[-1]["action"], "references")
+            self.assertEqual(backend.requests[-1]["path"], row["path"])
+            backend.completed.emit({"referenceNotes": [note]})
+            QTest.qWait(30)
+            self.assertEqual(self.text("detailNotes"), "Original note\n\n" + note)
+            self.escape()
+
     def test_single_catalog_source_shows_checks_without_filters_and_expands_in_place(self):
         backend = Backend(self.inventory(2))
         content = self.open(backend)

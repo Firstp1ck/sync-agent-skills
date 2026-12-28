@@ -10,7 +10,7 @@ import yaml
 
 from . import jsonc
 from .codex_plugins import plugin_skill_roots
-from .compatibility import Check, codex_note, manual_note, reference_notes
+from .compatibility import Check, codex_note, has_references, manual_note, reference_notes
 from .common import Context, MAX_BYTES, MAX_DEPTH, MAX_FILES, SkillError, digest, file_node, read_bytes, snapshot, symlink_node
 
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
@@ -76,8 +76,15 @@ def metadata(text: str) -> tuple[dict, str]:
 def validate(path: Path) -> dict:
     info, _, text = _validate(path)
     if not info["errors"]:
-        info["warnings"].extend(item.detail for item in reference_notes(text, None))
+        info["referencesPending"] = has_references(text)
     return info
+
+
+def check_references(path: Path, home: Path) -> list[str]:
+    info, _, text = _validate(path)
+    if info["errors"]:
+        raise SkillError(info["errors"][0])
+    return [item.detail for item in reference_notes(text, home)]
 
 
 def _validate(path: Path) -> tuple[dict, Check | None, str]:
@@ -135,6 +142,7 @@ class SkillSource:
     warnings: list[str]
     entry_hash: str
     checks: list[Check] = field(default_factory=list)
+    references_pending: bool = False
 
     @property
     def fingerprint(self) -> str:
@@ -181,7 +189,7 @@ def inspect_source(path: Path, tools: list[str] | None = None, *, review_home: P
         info["warnings"].append("Resource symlinks are preserved, not followed during tree validation. External, missing or cyclic targets may not work in another harness.")
     entry = read_bytes(file.resolve(strict=True), 1024 * 1024)
     text = entry.decode("utf-8")
-    references = reference_notes(text, review_home)
+    references = reference_notes(text, review_home) if review_home is not None else []
     checks.extend(references)
     info["warnings"].extend(item.detail for item in references)
     selected = tools or []
@@ -193,7 +201,8 @@ def inspect_source(path: Path, tools: list[str] | None = None, *, review_home: P
     if any(tool != "codex" for tool in selected) and re.search(r"\bimage_gen\b|\$CODEX_HOME", text):
         info["warnings"].append("Codex-specific tools or paths appear in this skill; other harnesses may require an explicitly configured equivalent.")
     info["warnings"].append(COMPATIBILITY_NOTICE)
-    return SkillSource(info["name"], info["description"], file, file.parent, kind, tree, info["warnings"], digest(file_node(entry)), checks)
+    return SkillSource(info["name"], info["description"], file, file.parent, kind, tree, info["warnings"], digest(file_node(entry)), checks,
+                       references_pending=review_home is None and has_references(text))
 
 
 def skill_snapshot(path: Path, alias: str | None = None) -> tuple[str, dict, list[str]]:

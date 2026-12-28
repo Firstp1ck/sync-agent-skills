@@ -87,6 +87,73 @@ class CompatibilityTests(CatalogSandbox):
         self.assertIn("Missing here · ~/my guide.md", info["warnings"])
         self.assertIn("Available here · Folder ~/modules/", info["warnings"])
 
+    def test_templates_check_the_fixed_directory_only(self):
+        (self.home / "jobs").mkdir()
+        (self.home / "file").touch()
+        notes = self.notes("`~/jobs/<cwd basename>/<id>/` `~/absent/<id>.md` ~/file/*")
+        self.assertIn("Base folder found · ~/jobs/<cwd basename>/<id>/", notes)
+        self.assertIn("Base folder missing · ~/absent/<id>.md", notes)
+        self.assertIn("Expected a folder · ~/file/*", notes)
+
+    def test_terminal_directory_link_can_be_checked_without_probing_children(self):
+        target = self.root / "other-drive"
+        target.mkdir()
+        (self.home / "archive").symlink_to(target)
+        (self.home / "broken").symlink_to(self.root / "gone")
+        notes = self.notes("~/archive ~/broken ~/archive/private")
+        self.assertIn("Available here · Linked folder ~/archive", notes)
+        self.assertIn("Missing here · ~/broken", notes)
+        self.assertIn("Outside home · ~/archive/private", notes)
+        self.assertNotIn(str(target), " ".join(notes))
+
+    def test_home_defaults_check_active_path_and_keep_override_private(self):
+        for folder in (".codex/skills", ".config/hypr", "custom/skills"):
+            (self.home / folder).mkdir(parents=True)
+        body = 'ls "${XDG_CONFIG_HOME:-$HOME/.config}/hypr/" "${CODEX_HOME:-$HOME/.codex}/skills"'
+        notes = self.notes(body)
+        self.assertIn("Available here · Folder ~/.config/hypr/", notes)
+        self.assertIn("Available here · Folder ~/.codex/skills", notes)
+        self.assertIn("Using default · ${CODEX_HOME} → ~/.codex", notes)
+        self.assertNotIn("Unknown", " ".join(notes))
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.home / "custom")}):
+            notes = self.notes(body)
+            self.assertIn("Configured · ${CODEX_HOME}", notes)
+            self.assertIn("Available here · Folder ${CODEX_HOME}/skills", notes)
+            self.assertNotIn("custom", " ".join(notes))
+            self.assertNotIn(".codex", " ".join(notes))
+
+    def test_shell_defaults_do_not_probe_literal_examples_or_external_overrides(self):
+        example = "${CODEX_HOME:-$HOME/.codex}/skills"
+        self.assertEqual(self.notes("echo '" + example + "'"), ["Unknown · ${CODEX_HOME}"])
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.root / "private")}):
+            notes = self.notes(example)
+            self.assertIn("Outside home · ${CODEX_HOME}/skills", notes)
+            self.assertNotIn("private", " ".join(notes))
+
+    def test_external_link_checks_reject_files_and_do_not_inspect_descendants(self):
+        target = self.root / "external"
+        target.mkdir()
+        (target / "entry").touch()
+        (self.home / "link").symlink_to(target)
+        (self.home / "file-link").symlink_to(target / "entry")
+        notes = self.notes("~/link/entry ~/link/<id> ~/file-link")
+        self.assertEqual(notes, ["Outside home · ~/link/entry", "Outside home · ~/link/<id>",
+                                 "Outside home · ~/file-link"])
+
+    def test_details_check_references_on_demand_for_discovery_and_library(self):
+        self.notes("Read ~/available.txt or ~/missing.txt")
+        self.register()
+        bridge = Bridge(self.ctx)
+        self.addCleanup(bridge.close)
+        listing = bridge.handle({"action": "list", "sources": [str(self.source)]})
+        (self.home / "available.txt").touch()
+        for row in (listing["skills"][0], listing["library"][0]):
+            self.assertTrue(row["referencesPending"])
+            self.assertNotIn("Unchecked", " ".join(row["warnings"]))
+            result = bridge.handle({"action": "references", "path": row.get("path") or row["source"]})
+            self.assertIn("Available here · File ~/available.txt", result["referenceNotes"])
+            self.assertIn("Missing here · ~/missing.txt", result["referenceNotes"])
+
     def test_unresolved_references_and_tools_do_not_run_or_expose_values(self):
         tool = self.home / "pi"
         tool.write_text("#!/bin/sh\ntouch " + str(self.home / "ran") + "\n")
@@ -95,7 +162,7 @@ class CompatibilityTests(CatalogSandbox):
             notes = self.notes("Use pi install, archwiki_search, $PI_KEY, ${CODEX_HOME} and ~/src/*.")
         joined = " ".join(notes)
         for phrase in ("Available on PATH · pi", "Client tool unverified · archwiki_search",
-                       "Configured · $PI_KEY", "Unknown · ${CODEX_HOME}", "Unchecked · ~/src/*"):
+                       "Configured · $PI_KEY", "Unknown · ${CODEX_HOME}", "Base folder missing · ~/src/*"):
             self.assertIn(phrase, joined)
         self.assertNotIn("private", joined)
         self.assertFalse((self.home / "ran").exists())
@@ -230,7 +297,7 @@ class CompatibilityTests(CatalogSandbox):
         self.notes(" ".join(paths + paths))
         row = catalog.register(self.ctx, [self.source]).preview()["catalogSources"][0]
         group, = row["details"]
-        self.assertEqual(group["referenceState"], "Unchecked")
+        self.assertEqual(group["referenceState"], "Missing")
         self.assertEqual(len(set(group["items"])), 2)
         self.assertEqual(group["items"], row["overview"][0]["items"])
         self.assertTrue(all(len(label) <= 240 for label in group["items"]))
@@ -261,8 +328,8 @@ class CompatibilityTests(CatalogSandbox):
         (self.home / "linked").symlink_to(outside)
         notes = self.notes("~/linked/openai.yaml ~/../outside/openai.yaml", "disable-model-invocation: true\n")
         self.assertIn("Codex · Unverified", " ".join(notes))
-        self.assertIn("Unchecked · ~/linked/openai.yaml", notes)
-        self.assertIn("Unchecked · ~/../outside/openai.yaml", notes)
+        self.assertIn("Outside home · ~/linked/openai.yaml", notes)
+        self.assertIn("Outside home · ~/../outside/openai.yaml", notes)
 
     def test_inaccessible_and_missing_are_distinct(self):
         (self.home / "present").touch()

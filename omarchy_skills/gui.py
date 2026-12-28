@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import activation, catalog, environments, maintenance, manager, native_qualification, policy, runtime_policy, runtime_transactions, setup_guide
 from .common import Context, SkillError, TOOLS, clean
-from .skills import inspect_source, validate
+from .skills import check_references, inspect_source, validate
 from .storage import apply, apply_reconciliation, recover, recovery_plan, recovery_status
 
 MAX_REQUEST = 1024 * 1024
@@ -184,6 +184,9 @@ class Bridge:
                                 "executable": str(evidence.executable), "expiresIn": 300,
                                 "runtimeVerification": "not verified", "settingsChanged": False})
             return {"nativeInspection": results, "demo": self.demo}
+        if action == "references":
+            path = self.path(request.get("path"))
+            return {"referenceNotes": check_references(path, ctx.home)}
         if action == "validate":
             path = self.path(request.get("path"))
             info = validate(path)
@@ -191,6 +194,7 @@ class Bridge:
                 try:
                     source = inspect_source(path, review_home=ctx.home)
                     info["warnings"] = source.warnings
+                    info["referencesPending"] = False
                 except (SkillError, OSError, ValueError) as exc:
                     info["errors"].append(clean(exc))
             return {"validation": info}

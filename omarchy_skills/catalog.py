@@ -893,6 +893,7 @@ def inventory(ctx, extra=None, *, instances=(), environ=None):
             except (SkillError, OSError, RuntimeError, ValueError) as exc:
                 assignment_issues[environment_id] = str(exc)
         row = {"id": source_id, "source_id": source_id, "name": record["name"], "source": record["path"],
+               "referencesPending": bool(source and source.references_pending),
                "description": description, "mode": "copy" if record["kind"] == "legacy-copy" else "link",
                "source_kind": record["kind"], "legacy_copy": record["kind"] == "legacy-copy",
                "integrity": status, "warnings": warnings, "provenance": record["provenance"],

@@ -356,6 +356,7 @@ def _legacy_inventory(ctx: Context, sources: list[Path] | None = None) -> dict:
         warnings, description = [], ""
         linked_targets, link_issues = [], {}
         source_identity = None
+        source = None
         mode = record.get("mode", "copy")
         status = "legacy copy"
         if mode == "link":
@@ -389,6 +390,7 @@ def _legacy_inventory(ctx: Context, sources: list[Path] | None = None) -> dict:
             warnings = ["Legacy copied entry: no automatic conversion. Remove unchanged managed copies explicitly, then link the original source."]
         result["library"].append({"name": name, "source": record["source"], "description": description,
                                   "mode": mode, "integrity": status, "warnings": warnings,
+                                  "referencesPending": bool(source and source.references_pending),
                                   "owned_targets": list(record["targets"]),
                                   "linked_targets": sorted(linked_targets), "link_issues": link_issues,
                                   "link_integrity": status})
