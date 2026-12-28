@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 from test_catalog_v2 import CatalogSandbox
@@ -99,9 +100,12 @@ class CompatibilityTests(CatalogSandbox):
         target = self.root / "other-drive"
         target.mkdir()
         (self.home / "archive").symlink_to(target)
+        (self.root / "drive").symlink_to(target)
+        (self.home / "relative").symlink_to("../drive")
         (self.home / "broken").symlink_to(self.root / "gone")
-        notes = self.notes("~/archive ~/broken ~/archive/private")
+        notes = self.notes("~/archive ~/broken ~/archive/private ~/relative")
         self.assertIn("Available here · Linked folder ~/archive", notes)
+        self.assertIn("Available here · Linked folder ~/relative", notes)
         self.assertIn("Missing here · ~/broken", notes)
         self.assertIn("Outside home · ~/archive/private", notes)
         self.assertNotIn(str(target), " ".join(notes))
@@ -122,9 +126,49 @@ class CompatibilityTests(CatalogSandbox):
             self.assertNotIn("custom", " ".join(notes))
             self.assertNotIn(".codex", " ".join(notes))
 
+    def test_quoted_default_keeps_spaces_and_literal_punctuation(self):
+        (self.home / ".codex").mkdir()
+        for name in ("My Skills", "File.", "File:", "A, B"):
+            (self.home / ".codex" / name).touch()
+            notes = self.notes('ls "${CODEX_HOME:-$HOME/.codex}/' + name + '"')
+            self.assertIn("Available here · File ~/.codex/" + name, notes)
+        base = self.home / "My Skills:"
+        base.mkdir()
+        (base / "File.").touch()
+        notes = self.notes('ls "${CODEX_HOME:-$HOME/My Skills:}/File."')
+        self.assertIn("Available here · File ~/My Skills:/File.", notes)
+        self.assertIn("Using default · ${CODEX_HOME} → ~/My Skills:", notes)
+
+    def test_quoted_default_accepts_literal_shell_punctuation(self):
+        base = self.home / "Config+Files & Notes;"
+        base.mkdir()
+        (base / "File.").touch()
+        notes = self.notes('ls "${CODEX_HOME:-$HOME/Config+Files & Notes;}/File."')
+        self.assertIn("Available here · File ~/Config+Files & Notes;/File.", notes)
+
+    def test_concatenated_literal_does_not_hide_later_paths(self):
+        (self.home / "real").touch()
+        notes = self.notes("""printf '%s' prefix'"${CODEX_HOME:-$HOME/.codex}/sample' ~/real 'trailing"'""")
+        self.assertEqual(notes, ["Unknown · ${CODEX_HOME}", "Available here · File ~/real"])
+
+    def test_default_filter_keeps_source_spelling_with_and_without_override(self):
+        default = "${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
+        literal = "~/.config/hypr"
+        (self.home / ".config/hypr").mkdir(parents=True)
+        for value in ("", str(self.home / ".config")):
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": value}):
+                self.notes(f'ls "{default}" {literal}')
+                row, = catalog.register(self.ctx, [self.source]).preview()["catalogSources"]
+                refs = [item for group in row["details"] if group.get("referenceState") == "Available"
+                        for item in group["items"]]
+                self.assertEqual(refs, [default, literal])
+
     def test_shell_defaults_do_not_probe_literal_examples_or_external_overrides(self):
         example = "${CODEX_HOME:-$HOME/.codex}/skills"
         self.assertEqual(self.notes("echo '" + example + "'"), ["Unknown · ${CODEX_HOME}"])
+        (self.home / "real").touch()
+        notes = self.notes("""printf '%s' '"${CODEX_HOME:-$HOME/.codex}/sample' ~/real 'trailing"'""")
+        self.assertEqual(notes, ["Unknown · ${CODEX_HOME}", "Available here · File ~/real"])
         with patch.dict(os.environ, {"CODEX_HOME": str(self.root / "private")}):
             notes = self.notes(example)
             self.assertIn("Outside home · ${CODEX_HOME}/skills", notes)
@@ -139,6 +183,50 @@ class CompatibilityTests(CatalogSandbox):
         notes = self.notes("~/link/entry ~/link/<id> ~/file-link")
         self.assertEqual(notes, ["Outside home · ~/link/entry", "Outside home · ~/link/<id>",
                                  "Outside home · ~/file-link"])
+
+    def test_link_descendants_stop_before_any_external_metadata_lookup(self):
+        external = self.root / "external"
+        external.mkdir()
+        (external / "back").symlink_to(self.home)
+        (self.home / "gone").symlink_to(external / "missing")
+        (self.home / "via").symlink_to(external / "back")
+        (self.home / "local").symlink_to("via")
+        (self.home / "relative").symlink_to("../external/back")
+        (self.home / "file").touch()
+
+        def guard(original):
+            def guarded(path, *args, **kwargs):
+                if not isinstance(path, int):
+                    self.assertFalse(Path(path).is_relative_to(external), path)
+                return original(path, *args, **kwargs)
+            return guarded
+
+        paths = ["~/gone/file", "~/gone/<id>", "~/via/file", "~/local/file", "~/relative/file"]
+        with patch.object(os, "lstat", guard(os.lstat)), patch.object(os, "stat", guard(os.stat)):
+            self.assertEqual(self.notes(" ".join(paths)), ["Outside home · " + p for p in paths])
+            self.assertIn("Outside home · ~/via/file", self.notes('ls "${CODEX_HOME:-$HOME/via}/file"'))
+        self.assertEqual(self.notes("~/via"), ["Outside home · ~/via"])
+
+    def test_link_target_directory_marker_is_preserved(self):
+        (self.home / "file").touch()
+        for name, target in (("slash", "file/"), ("dot", "file/.")):
+            os.symlink(target, self.home / name)
+            self.assertEqual(self.notes("~/" + name), ["Missing here · ~/" + name])
+
+    def test_terminal_directory_alias_can_end_with_a_slash(self):
+        target = self.root / "drive"
+        target.mkdir()
+        (self.home / "drive").symlink_to(target)
+        os.symlink("drive/", self.home / "alias")
+        self.assertEqual(self.notes("~/alias"), ["Available here · Linked folder ~/alias"])
+
+    def test_terminal_alias_cannot_return_through_home_and_leave_again(self):
+        external = self.root / "drive"
+        external.mkdir()
+        (external / "back").symlink_to(self.home)
+        (self.home / "exit").symlink_to(external)
+        (self.home / "alias").symlink_to(external / "back/exit")
+        self.assertEqual(self.notes("~/alias"), ["Outside home · ~/alias"])
 
     def test_details_check_references_on_demand_for_discovery_and_library(self):
         self.notes("Read ~/available.txt or ~/missing.txt")

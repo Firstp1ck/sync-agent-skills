@@ -106,9 +106,11 @@ In a batch, **Manual use** shows skills that request explicit invocation. **Othe
 
 Counts in the menus cover the original batch. The result count reflects both filters and search. **Reset** clears all three. Approval always covers the entire batch.
 
+Path filters keep the spelling from the skill. For example, `${XDG_CONFIG_HOME:-$HOME/.config}/hypr` and `~/.config/hypr` stay separate even when they point to the same folder. In **Details**, **Back** or Escape returns to the list while a reference check finishes.
+
 - **Available here** means the app can read the file or read and enter the folder. Checks cover literal home paths and simple defaults such as `${CODEX_HOME:-$HOME/.codex}/skills`. The app checks the configured location when set and keeps its value private.
 - **Base found** means the fixed part of a template is accessible. For `~/jobs/<id>/report.md`, the app checks `~/jobs/`. It doesn't guess an ID or list the directory.
-- **Outside home** marks a path beyond the check's scope. A folder link in your home can point to another drive. If you own both the link and the folder, the app can check access to the folder itself. It skips paths beneath that external link. These checks do not change where the app can write.
+- **Outside home** marks a path beyond the check's scope. For paths beneath an external link, the check stops at the link. If the skill names the linked folder itself, the app can look up the destination, including drive aliases, and check access when you own both the link and the folder. It rejects redirects back into your home. These checks do not change where the app can write.
 - **Available on PATH** means the app found the command without running it. It recognizes `pi install` and common inline commands such as `git diff`. Client tools like `archwiki_search` need a separate check inside the client.
 
 For Pi, Claude and Codex environment variables, the app checks its own environment. A client may see different settings. Variable values stay private.

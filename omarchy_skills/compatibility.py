@@ -19,7 +19,10 @@ _VARIABLE_CONTEXT = 160
 _HOME = r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+)/"
 _DIRECTORY_KEYS = r"(?:XDG_(?:CONFIG|DATA|CACHE|STATE)_HOME|CODEX_HOME|PI_CODING_AGENT_DIR|CLAUDE_CONFIG_DIR)"
 _REFERENCE = re.compile(
-    rf"(?P<default>\$\{{(?P<key>{_DIRECTORY_KEYS}):-(?:\$HOME|\$\{{HOME\}})(?P<base>/[\w./-]*)\}}(?P<tail>/[^\s`'\"),;|]*)?)(?=$|[\s`'\"),;|])"
+    rf'(?P<default>(?P<delimiter>")?(?P<expression>\$\{{(?P<key>{_DIRECTORY_KEYS}):-(?:\$HOME|\$\{{HOME\}})'
+    r'(?P<base>/(?(delimiter)[^{}"\\\n$`]*|[\w./-]*))\}'
+    r"""(?(delimiter)(?P<quoted_tail>/[^"\n]*)?|(?P<tail>/[^\s`'"),;|]*)?))"""
+    r"""(?(delimiter)"|(?=$|[\s`'"),;|])))"""
     rf"|(?P<quoted>(?P<quote>[`'\"]){_HOME}[^`'\"\n]{{0,1024}}(?P=quote))"
     rf"|(?P<path>{_HOME}[^\s`'\"),;]+)"
     r"|(?P<env>\$\{?(?:CLAUDE|PI|CODEX)_\w+\}?)"
@@ -107,7 +110,63 @@ def codex_note(tree: dict) -> Check:
     return unknown
 
 
-def _path_note(label: str, home: Path) -> Check:
+def _reference_target(path: Path, home: Path, *, allow_external_folder: bool) -> Path | None:
+    """Stop at the first external hop, except for a directly named folder link."""
+    pending = list(reversed(path.relative_to(home).parts))
+    scope = current = home
+    require_folder = False
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":
+            if current == scope:
+                return None
+            current = current.parent
+            continue
+        candidate = current / part
+        if scope != home and candidate == home:
+            return None
+        info = candidate.lstat()
+        if not stat.S_ISLNK(info.st_mode):
+            if pending and not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError
+            current = candidate
+            continue
+        hops += 1
+        if hops > 40:
+            raise OSError("Too many symbolic links")
+        link_text = os.readlink(candidate)
+        raw = Path(link_text)
+        if not raw.is_absolute():
+            # Only leading parent steps can be collapsed before checking for more links.
+            parents = 0
+            for step in raw.parts:
+                if step != "..":
+                    break
+                current = current.parent
+                parents += 1
+            target = current.joinpath(*raw.parts[parents:])
+            if not current.is_relative_to(home) and target.is_relative_to(home):
+                return None
+        else:
+            target = raw
+        if not target.is_relative_to(scope):
+            if pending or not allow_external_folder or info.st_uid != os.getuid() or ".." in target.parts:
+                return None
+            # Walk drive aliases one hop at a time so a redirect back home
+            # cannot be hidden by another link leading out again.
+            scope = Path("/")
+        # Path strips a trailing slash or /. but the kernel requires a directory.
+        if not pending and link_text.endswith(("/", "/.")):
+            require_folder = True
+        pending.extend(reversed(target.relative_to(scope).parts))
+        current = scope
+    if require_folder and not stat.S_ISDIR(current.lstat().st_mode):
+        raise NotADirectoryError
+    return current
+
+
+def _path_note(label: str, home: Path, *, explicit: bool = True) -> Check:
     prefix, _, relative = label.partition("/")
     root = home
     if label.startswith("/"):
@@ -123,17 +182,11 @@ def _path_note(label: str, home: Path) -> Check:
     if not path.is_relative_to(home) or ".." in path.parts or ".." in parts:
         return outside
     try:
-        # Stop at an external link before consulting any name beneath it.
-        # Only the named directory itself can be checked across this boundary.
-        linked = False
-        current = home
-        for part in path.relative_to(home).parts:
-            current /= part
-            if current.is_symlink() and not current.resolve(strict=True).is_relative_to(home):
-                if template or current != path or current.lstat().st_uid != os.getuid():
-                    return outside
-                linked = True
-        info = path.stat()
+        target = _reference_target(path, home, allow_external_folder=explicit and not template)
+        if target is None:
+            return outside
+        linked = not target.is_relative_to(home)
+        info = target.lstat()
         folder = stat.S_ISDIR(info.st_mode)
         if linked and (not folder or info.st_uid != os.getuid()):
             return outside
@@ -141,7 +194,7 @@ def _path_note(label: str, home: Path) -> Check:
             return Check("Wrong type", label, {"Expected a folder": label}, True)
         if not folder and not stat.S_ISREG(info.st_mode):
             return Check("Special file", label, {"Special file": label}, True)
-        if not os.access(path, os.R_OK | (os.X_OK if folder else 0)):
+        if not os.access(target, os.R_OK | (os.X_OK if folder else 0)):
             raise PermissionError
         if template:
             return Check("Base found", label, {"Base folder found": label})
@@ -180,7 +233,8 @@ def _indirect_expansions(text: str) -> set[int]:
         elif part == quote:
             quote = None
         elif part in ("'", '"') and not quote:
-            if not fence and part == "'" and token.start() and text[token.start() - 1].isalnum():
+            if (not fence and part == "'" and token.start() and text[token.start() - 1].isalnum()
+                    and text[token.end():token.end() + 1] not in ('"', '$')):
                 continue
             quote = part
         elif part == r"\$":
@@ -198,7 +252,7 @@ def _indirect_expansions(text: str) -> set[int]:
 def _variable_use(match: re.Match, indirect: set[int]) -> tuple[str, str | None]:
     """Classify explicit instructions only. Never expand or display a shell word."""
     if match.lastgroup == "default":
-        if match.start() in indirect:
+        if match.start("expression") in indirect:
             return "Unknown", None
         if os.environ.get(match["key"]):
             return "Configured", None
@@ -252,8 +306,9 @@ def _variable_status(uses: set[tuple[str, str | None]], home: Path) -> tuple[str
     if len(uses) > 1:
         uses.discard(("Unknown", None))
     status, fallback = next(iter(uses)) if len(uses) == 1 else ("Unknown", None)
-    if fallback and fallback.startswith("~/") and (clean(fallback) != fallback or _path_note(fallback, home).label != "Available"):
-        status, fallback = "Unknown", None
+    if fallback and fallback.startswith("~/"):
+        if clean(fallback) != fallback or _path_note(fallback, home, explicit=False).label != "Available":
+            return "Unknown", None
     return status, fallback
 
 
@@ -284,17 +339,39 @@ def has_references(text: str) -> bool:
     return _REFERENCE.search(text) is not None
 
 
-def _references(text: str):
-    for match in _REFERENCE.finditer(text):
+def _trim_prose(label: str) -> str:
+    label = label.removesuffix(":")
+    return label if label.endswith("..") else label.removesuffix(".")
+
+
+def _references(text: str, indirect: set[int]):
+    position = 0
+    while match := _REFERENCE.search(text, position):
+        position = match.end()
         kind = match.lastgroup
         label = match.group(kind)
         if kind == "default":
             variable = "${" + match["key"] + "}"
-            yield "env", variable, match
+            yield "env", variable, variable, match
+            if match.start("expression") in indirect:
+                # A literal double quote inside a single-quoted word cannot
+                # delimit a path. Resume after the expansion to keep later references.
+                if match["delimiter"]:
+                    position = match.end("base") + 1
+                continue
             root = variable if os.environ.get(match["key"]) else "~" + match["base"]
-            yield "path", root + (match["tail"] or ""), match
+            if match["delimiter"]:
+                yield "path", root + (match["quoted_tail"] or ""), match["expression"], match
+            else:
+                yield "path", root + _trim_prose(match["tail"] or ""), _trim_prose(label), match
         else:
-            yield kind, label, match
+            if kind == "quoted":
+                label = label[1:-1]
+            elif kind == "path":
+                label = _trim_prose(label)
+            elif kind == "env" and label.startswith("${") and not label.endswith("}"):
+                label += "}"
+            yield kind, label, label, match
 
 
 def reference_notes(text: str, home: Path) -> list[Check]:
@@ -302,20 +379,10 @@ def reference_notes(text: str, home: Path) -> list[Check]:
     notes = []
     seen = set()
     variables: dict[str, _Variable] = {}
-    indirect = None
+    indirect = _indirect_expansions(text) if "${" in text else set()
     truncated = False
-    for kind, label, match in _references(text):
-        if kind == "quoted":
-            label = label[1:-1]
-        elif kind == "path":
-            if match.lastgroup == "default" and indirect is not None and match.start() in indirect:
-                continue
-            label = label.removesuffix(":")
-            if not label.endswith(".."):
-                label = label.removesuffix(".")
-        elif kind == "env":
-            if label.startswith("${") and not label.endswith("}"):
-                label += "}"
+    for kind, label, reference, match in _references(text, indirect):
+        if kind == "env":
             name = label.strip("${}")
             if name in variables:
                 variable = variables[name]
@@ -323,7 +390,7 @@ def reference_notes(text: str, home: Path) -> list[Check]:
                     variable.spellings.append(label)
                 variable.uses.add(_variable_use(match, indirect))
                 continue
-        if label in seen:
+        if reference in seen:
             continue
         if len(seen) == _MAX_REFERENCES:
             truncated = True
@@ -331,24 +398,22 @@ def reference_notes(text: str, home: Path) -> list[Check]:
             if variables:
                 continue
             break
-        seen.add(label)
-        if len(label) > _MAX_LABEL or clean(label) != label:
+        seen.add(reference)
+        if len(reference) > _MAX_LABEL or clean(reference) != reference:
             # Keep abbreviated menu entries distinct even for identical basenames.
-            suffix = "… " + digest({"reference": label})[:12]
-            short = clean(label[:_MAX_LABEL - len(suffix)]) + suffix
-            if clean(label) != label:
+            suffix = "… " + digest({"reference": reference})[:12]
+            short = clean(reference[:_MAX_LABEL - len(suffix)]) + suffix
+            if clean(reference) != reference:
                 check = Check("Invalid text", short, {"Nonprinting characters": short}, True)
             elif kind in ("path", "quoted") and len(label) <= 4096:
                 full = _path_note(label, home)
                 check = replace(full, value=short, rows={key: short for key in full.rows})
             else:
                 check = Check("Too long", short, {"Reference too long": short}, True)
-            label = short
+            reference = short
         elif kind == "tool":
             check = Check("Unverified", label, {"Client tool unverified": label}, True)
         elif kind == "env":
-            if indirect is None:
-                indirect = _indirect_expansions(text)
             variable = _Variable([label], {_variable_use(match, indirect)})
             variables[name] = variable
             notes.append(variable)
@@ -358,7 +423,7 @@ def reference_notes(text: str, home: Path) -> list[Check]:
             check = Check(status, label, {status + " on PATH": label}, status == "Missing")
         else:
             check = _path_note(label, home)
-        notes.append(replace(check, references=(label,)))
+        notes.append(replace(check, references=(reference,)))
     if variables:
         notes = _combine_defaults(notes, home)
     if truncated:
