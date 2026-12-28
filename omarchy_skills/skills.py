@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import glob
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import yaml
 
 from . import jsonc
-from .codex_plugins import plugin_skill_roots
-from .compatibility import Check, PiToolIndex, codex_note, has_references, manual_note, reference_notes
+from .codex_plugins import declares_skill, plugin_skill_roots
+from .compatibility import Check, PiToolIndex, codex_note, has_references, link_notes, manual_note, reference_notes
 from .common import Context, MAX_BYTES, MAX_DEPTH, MAX_FILES, SkillError, digest, file_node, read_bytes, snapshot, symlink_node
 
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
@@ -57,7 +57,7 @@ def check_existing_name(name: str) -> None:
         raise SkillError("Imported skill name must be a safe single filename without separators or control characters")
 
 
-def metadata(text: str) -> tuple[dict, str]:
+def metadata(text: str, *, positions: dict[str, int] | None = None) -> tuple[dict, str]:
     text = text.lstrip("\ufeff").replace("\r\n", "\n")
     match = re.match(r"\A---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)", text)
     if not match or len(match[1]) > 65536:
@@ -65,9 +65,16 @@ def metadata(text: str) -> tuple[dict, str]:
     try:
         # BaseLoader preserves scalar text, including valid names such as 'on'.
         # No Python constructors or executable YAML tags are used.
-        data = yaml.load(match[1], Loader=FrontmatterLoader)
+        loader = FrontmatterLoader(match[1])
+        try:
+            root = loader.get_single_node()
+            data = loader.construct_document(root) if root is not None else None
+            if positions is not None and isinstance(root, yaml.MappingNode):
+                positions.update((key.value, key.start_mark.line + 2) for key, _ in root.value)
+        finally:
+            loader.dispose()
     except yaml.YAMLError as exc:
-        raise SkillError(f"Invalid YAML frontmatter: {exc}") from exc
+        raise SkillError("Invalid YAML frontmatter") from exc
     if not isinstance(data, dict):
         raise SkillError("Skill frontmatter must be a mapping")
     return data, text[match.end():]
@@ -88,7 +95,7 @@ def check_references(path: Path, ctx: Context, *, manual_policy: bool = False) -
     info, manual, text = _validate(path)
     if info["errors"]:
         raise SkillError(info["errors"][0])
-    checks = reference_notes(text, ctx.home, PiToolIndex(ctx))
+    checks = reference_notes(text, ctx.home, PiToolIndex(ctx), directory=Path(info["path"]).parent.resolve())
     if manual_policy and manual:
         checks.insert(0, codex_note(Path(info["path"]).parent))
     return checks
@@ -102,7 +109,9 @@ def check_topics(checks: list[Check], warnings: list[str]) -> list[dict]:
     for check in checks:
         message = check.detail
         index = next(i for i, warning in positions if warning == message)
-        topics.extend({"index": index, "label": label, "value": value, "attention": check.attention}
+        topics.extend({"index": index, "label": label, "value": value, "attention": check.attention,
+                       "line": check.line, "status": check.label,
+                       **({"migration": {"from": check.migration[0], "to": check.migration[1]}} if check.migration else {})}
                       for label, value in check.rows.items())
     return topics
 
@@ -118,14 +127,18 @@ def _note(info: dict, label: str, summary: str, message: str, *, attention: bool
     info["warnings"].append(message)
 
 
-def _validate(path: Path) -> tuple[dict, Check | None, str]:
+def _validate(path: Path, *, entry_target: Path | None = None, context: Context | None = None) -> tuple[dict, Check | None, str]:
     text = ""
     manual = None
     file = path / "SKILL.md" if path.is_dir() else path
     result = {"path": str(file), "name": file.parent.name, "description": "", "errors": [], "warnings": []}
     try:
-        text = read_bytes(file.resolve(strict=True), 1024 * 1024).decode("utf-8")
-        data, body = metadata(text)
+        target = entry_target or file.resolve(strict=True)
+        if file.suffix.lower() != ".md" or target.suffix.lower() != ".md":
+            raise SkillError("Select a Markdown skill with a Markdown target.")
+        text = read_bytes(target, 1024 * 1024).decode("utf-8")
+        positions = {}
+        data, body = metadata(text, positions=positions)
         name = data.get("name")
         if isinstance(name, str):
             result["name"] = name
@@ -151,6 +164,7 @@ def _validate(path: Path) -> tuple[dict, Check | None, str]:
         if extras:
             _note(result, "Client fields", ", ".join(extras), "Other tools may ignore " + ", ".join(extras) + ".")
         if manual:
+            manual = replace(manual, line=positions["disable-model-invocation"])
             result["warnings"].append(manual.detail)
         if data.get("compatibility"):
             compatibility = str(data["compatibility"])[:1000]
@@ -165,10 +179,23 @@ def _validate(path: Path) -> tuple[dict, Check | None, str]:
         if execution:
             _note(result, "Execution rules", ", ".join(execution),
                   "Check how the receiving client handles " + ", ".join(execution) + ".", attention=True)
-        for parent in list(file.parent.resolve().parents)[:5] + [file.parent.resolve()]:
-            if (parent / ".codex-plugin/plugin.json").is_file():
-                _note(result, "Codex plugin", "Check plugin dependencies and access",
-                      "Codex plugin skill: linking its files does not install the plugin's apps, MCP tools, runtime resources, authentication, or license permissions. Verify those requirements separately.", attention=True)
+        for topic in result.get("warningTopics", []):
+            fields = {"Client fields": extras, "Skill name": ["name"], "Folder name": ["name"],
+                      "Compatibility": ["compatibility"],
+                      "Execution rules": (["context"] if data.get("context") == "fork" else []) + ["allowed-tools"]}
+            keys = fields.get(topic["label"], [])
+            key = next((key for key in keys if key in positions), None)
+            if key:
+                topic.update(line=positions[key], field=key)
+        directory = file.parent.resolve()
+        for parent in (directory, *directory.parents[:MAX_DEPTH]):
+            native = declares_skill(parent, directory / file.name)
+            if native or (context and (parent / ".claude-plugin/plugin.json").is_file()
+                          and any((directory / file.name).is_relative_to(root.path)
+                                  for root in plugin_skill_roots(context, []))):
+                result["pluginManifest"] = ".codex-plugin/plugin.json" if native else ".claude-plugin/plugin.json"
+                _note(result, "Codex plugin", "Incompatible as a standalone skill",
+                      "Codex plugin skill. Standalone links cannot supply the plugin's apps, MCP tools, runtime resources, authentication or permissions.", attention=True)
                 break
     except (SkillError, OSError, UnicodeError, RecursionError) as exc:
         result["errors"].append(str(exc))
@@ -207,7 +234,7 @@ def inspect_source(path: Path, tools: list[str] | None = None, *, review_home: P
     file = path / "SKILL.md" if path.is_dir() else path
     # Resolve the containing directory, not the contents of a SKILL.md link.
     file = file.parent.resolve(strict=True) / file.name
-    info, manual, _ = _validate(file)
+    info, manual, _ = _validate(file, context=pi_tools.context if pi_tools else None)
     if info["errors"]:
         raise SkillError("; ".join(info["errors"]))
     kind = "directory" if file.name == "SKILL.md" else "standalone"
@@ -230,19 +257,25 @@ def inspect_source(path: Path, tools: list[str] | None = None, *, review_home: P
         codex = codex_note(tree)
         checks.extend([manual, codex])
         info["warnings"].append(codex.detail)
-    def has_links(node):
-        return node["kind"] == "symlink" or (node["kind"] == "dir" and any(has_links(n) for n in node["entries"].values()))
-    if has_links(tree):
-        _note(info, "Resource links", "Check linked files in the receiving client",
-              "Resource symlinks are preserved, not followed during tree validation. External, missing or cyclic targets may not work in another harness.", attention=True)
+    def linked_paths(node, path):
+        if node["kind"] == "symlink":
+            yield path
+        elif node["kind"] == "dir":
+            for name, child in node["entries"].items():
+                yield from linked_paths(child, path / name)
+    links = list(linked_paths(tree, file.parent))
+    if links:
+        issues = link_notes(links, file.parent, review_home)
+        _note(info, "Resource links", issues.value, issues.detail, attention=issues.attention)
     entry = read_bytes(file.resolve(strict=True), 1024 * 1024)
     text = entry.decode("utf-8")
-    references = reference_notes(text, review_home, pi_tools) if review_home is not None else []
+    references = reference_notes(text, review_home, pi_tools, directory=file.parent) if review_home is not None else []
     checks.extend(references)
     info["warnings"].extend(item.detail for item in references)
     selected = tools or []
     other_tools = [tool for tool in selected if tool != "pi"]
-    if other_tools and re.search(r"\b(?:archwiki_\w+|hyprwiki_\w+|repo_explorer_explore|questionnaire)\b", text):
+    if other_tools and any(check.label in ("Pi source match", "Unverified") and check.value != "image_gen"
+                           for check in references):
         info["warnings"].append("Named Pi integrations appear in the instructions; verify equivalents in " + ", ".join(other_tools) + ". Symlinks do not provide those tools.")
     if any(tool != "claude" for tool in selected) and re.search(r"\$\{?CLAUDE_", text):
         info["warnings"].append("Claude-specific environment variables may be unavailable in other clients.")

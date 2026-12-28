@@ -22,7 +22,7 @@ ColumnLayout {
             classified.add(message)
             if (!categories.includes(topic.label)) categories.push(topic.label)
             overview.push({label: topic.label, items: [topic.summary], attention: topic.attention})
-            details.push({label: topic.label, items: [message], attention: topic.attention})
+            details.push({label: topic.label, items: [message], attention: topic.attention, lines: topic.line ? [topic.line] : []})
         }
         const extra = (source.otherNotes || source.notes).filter(note => !classified.has(note))
         if (source.manualUse && overview.some(item => item.label === "Codex" && item.attention))

@@ -381,7 +381,12 @@ def _catalog_source(source, added):
                 if state:
                     group["referenceState"] = state
                 group["items"].extend(check.references or (value,))
-                if state in ("Using default", "Pi source match"):
+                if check.line:
+                    group.setdefault("lines", []).append(check.line)
+                if check.migration:
+                    group["migration"] = {"from": check.migration[0], "to": check.migration[1]}
+                if state in ("Using default", "Pi source match", "Fallback available", "Configuration needed",
+                             "Optional", "Generated", "Not applicable", "Unverified"):
                     group.setdefault("displayItems", []).append(value)
         row["overview"] = sorted(groups.values(), key=lambda group: not group["attention"])
         row["details"] = list(expanded.values())

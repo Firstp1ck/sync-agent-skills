@@ -14,6 +14,7 @@ from pathlib import Path
 from . import activation, catalog, environments, maintenance, manager, native_qualification, policy, runtime_policy, runtime_transactions, setup_guide
 from .common import Context, SkillError, TOOLS, clean
 from .compatibility import PiToolIndex
+from .readiness import review
 from .skills import check_references, check_topics, inspect_source, validate
 from .storage import apply, apply_reconciliation, recover, recovery_plan, recovery_status
 
@@ -185,6 +186,13 @@ class Bridge:
                                 "executable": str(evidence.executable), "expiresIn": 300,
                                 "runtimeVerification": "not verified", "settingsChanged": False})
             return {"nativeInspection": results, "demo": self.demo}
+        if action == "compatibility":
+            client = text(request.get("client"), "client", limit=48)
+            if client not in {item.value for item in environments.Client}:
+                raise SkillError("Choose a recognized client")
+            paths = strings(request.get("paths"), "paths", limit=32)
+            index = PiToolIndex(ctx)
+            return {"compatibility": [review(self.path(path), ctx, client, index) for path in paths]}
         if action == "references":
             path = self.path(request.get("path"))
             checks = check_references(path, ctx, manual_policy=request.get("manualPolicy") is True)

@@ -19,10 +19,12 @@ ColumnLayout {
             covered.add(topic.index)
             let group = groups.find(item => item.label === topic.label)
             if (!group) {
-                group = {label: topic.label, attention: topic.attention, items: []}
+                group = {label: topic.label, attention: topic.attention, items: [], lines: []}
                 groups.push(group)
             }
             if (!group.items.includes(text)) group.items.push(text)
+            if (topic.line && !group.lines.includes(topic.line)) group.lines.push(topic.line)
+            if (topic.migration) group.migration = topic.migration
         }
         return {groups: groups.sort((a, b) => Number(b.attention) - Number(a.attention)),
                 remaining: messages.filter((value, index) => !covered.has(index))}

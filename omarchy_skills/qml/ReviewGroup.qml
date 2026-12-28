@@ -28,18 +28,37 @@ RowLayout {
             }
         }
     }
-    Label {
-        theme: group.theme
-        objectName: group.namePrefix + group.modelData.label
+    ColumnLayout {
         Layout.fillWidth: true
         Layout.alignment: Qt.AlignTop
-        topPadding: group.theme.space(5)
-        text: {
-            const lines = group.modelData.displayItems || group.modelData.items
-            const value = lines.join(group.expanded ? "\n" : "  ·  ")
-            return group.expanded && group.modelData.label === "Compatibility"
-                ? value.replace(/^Declared compatibility: /, "") : value
+        spacing: group.theme.space(3)
+        Label {
+            theme: group.theme
+            objectName: group.namePrefix + group.modelData.label
+            Layout.fillWidth: true
+            topPadding: group.theme.space(5)
+            text: {
+                const lines = group.modelData.displayItems || group.modelData.items
+                const value = lines.join(group.expanded ? "\n" : "  ·  ")
+                return group.expanded && group.modelData.label === "Compatibility"
+                    ? value.replace(/^Declared compatibility: /, "") : value
+            }
+            wrapMode: Text.Wrap
         }
-        wrapMode: Text.Wrap
+        Label {
+            theme: group.theme
+            Layout.fillWidth: true
+            visible: text !== ""
+            text: group.expanded && group.modelData.lines && group.modelData.lines.length
+                ? (group.modelData.lines.length === 1 ? "Line " : "Lines ") + group.modelData.lines.join(", ") : ""
+            color: group.theme.muted
+            font.pixelSize: group.theme.font.bodySmall
+            wrapMode: Text.Wrap
+        }
+        MigrationPreview {
+            theme: group.theme
+            Layout.fillWidth: true
+            paths: group.expanded && group.modelData.migration || null
+        }
     }
 }

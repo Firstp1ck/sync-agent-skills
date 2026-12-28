@@ -164,6 +164,43 @@ class SetupTests(unittest.TestCase):
         item = self.window.activeFocusItem()
         return item.objectName() if item else ""
 
+    def test_compatibility_view_filters_switches_clients_and_previews_without_writes(self):
+        data = self.client_inventory(2, "pi", "codex")
+        data["skills"] = [dict(data["skills"][0], path=str(self.home / f"skill-{i}/SKILL.md"), name=f"skill-{i}")
+                          for i in range(35)]
+        backend = Backend(data)
+        content = self.open(backend)
+        self.window.resize(760, 640)
+        self.press("openCompatibility")
+        seen = []
+        for size in (32, 3):
+            request = backend.requests[-1]
+            self.assertEqual(request["action"], "compatibility")
+            self.assertEqual(len(request["paths"]), size)
+            rows = []
+            for path in request["paths"]:
+                special = len(seen) == 34
+                seen.append(path)
+                rows.append({"path": path, "status": "Configuration needed" if special else "Available",
+                             "attention": special, "findings": [{"instruction": "config", "line": 24,
+                             "evidence": "Missing file", "resolution": "Choose a file", "attention": True,
+                             "status": "Configuration needed", "migration": {"from": "~/old", "to": "~/new"}}] if special else []})
+            backend.completed.emit({"compatibility": rows})
+        QTest.qWait(60)
+        self.assertEqual(len(set(seen)), 35)
+        self.choose_catalog_filter("compatibilityStatus", 1)
+        self.assertEqual(self.item("compatibilityList").property("count"), 1)
+        self.press("compatibilityDetails")
+        self.assertIn("SKILL.md:24", self.text("findingOrigin"))
+        self.press("migrationPreview")
+        self.assertIn("~/new", self.text("migrationPaths"))
+        self.escape()
+        self.assertEqual(content.property("tab"), 7)
+        self.choose_catalog_filter("compatibilityClient", 1)
+        self.assertNotEqual(backend.requests[-1]["client"], request["client"])
+        self.assertEqual(self.item("compatibilityList").property("count"), 0)
+        self.assertEqual({req["action"] for req in backend.requests}, {"list", "compatibility"})
+
     def test_details_recheck_references_without_losing_skill_warnings(self):
         inventory = self.inventory(2, auto_open=False)
         row = inventory["skills"][0]

@@ -441,6 +441,7 @@ Item {
         dialog = ""
         if (token) backend.send({ action: "cancel" })
         token = ""
+        if (index === 7) compatibilityView.start()
     }
     // Moves the keyboard focus along when the control that was used disappears.
     function visit(index) {
@@ -454,6 +455,7 @@ Item {
         else if (tab === 2) createName.forceActiveFocus()
         else if (tab === 3) validatePath.forceActiveFocus()
         else if (tab === 6) setupView.focusNext()
+        else if (tab === 7) compatibilityView.focusClient()
         else {
             let next = (tab === 4 ? toolsView : workspaceView).nextItemInFocusChain(true)
             if (next) next.forceActiveFocus()
@@ -478,6 +480,7 @@ Item {
     function showDetails(row) {
         if (busy || preview) return
         detailRow = row
+        if (detailScroll.contentItem instanceof Flickable) (detailScroll.contentItem as Flickable).contentY = 0
         dialog = "details"
         detailBack.forceActiveFocus()
         if (row.referencesPending) request({action: "references", path: row.path || row.source,
@@ -630,6 +633,9 @@ Item {
                 root.preserveNotice = false
                 root.offerSetup()
                 if (root.tab === 6 && !root.busy) Qt.callLater(setupView.scanned)
+                if (root.tab === 7) compatibilityView.start()
+            } else if (result.compatibility) {
+                compatibilityView.receive(result.compatibility)
             } else if (result.setupPreference) {
                 root.inventoryData = Object.assign({}, root.inventoryData, {setup: Object.assign({}, root.setupGuide, {autoOpen: result.setupPreference.autoOpen})})
                 root.message = result.setupPreference.autoOpen ? "Setup will open on start until you have a catalog." : "Setup will not open on its own. You can open it from the sidebar at any time."
@@ -680,6 +686,7 @@ Item {
             }
         }
         function onFailed(error) {
+            if (root.tab === 7) compatibilityView.fail()
             root.messageError = true
             root.message = error
             if (!root.loaded) root.loadFailed = true
@@ -760,6 +767,7 @@ Item {
                         spacing: root.theme.space(2)
                         ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "All skills  ·  " + (root.inventoryData.skills || []).length; primary: root.tab === 0; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(0) }
                         ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Library  ·  " + (root.inventoryData.library || []).length; primary: root.tab === 1; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(1) }
+                        ActionButton { theme: root.theme; objectName: "openCompatibility"; flat: true; Layout.fillWidth: true; text: "Compatibility"; primary: root.tab === 7; leftAlign: true; enabled: root.loaded && !root.busy; onClicked: root.navigate(7) }
                         Item { Layout.preferredHeight: root.theme.space(root.theme.gap) }
                         ActionButton { theme: root.theme; objectName: "openSetup"; flat: true; Layout.fillWidth: true; text: "Setup" + (root.loaded ? "  ·  " + root.setupDone + "/" + root.setupSteps.length : ""); primary: root.tab === 6; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(6) }
                         ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Scope & sources"; primary: root.tab === 5; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(5) }
@@ -774,6 +782,7 @@ Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         Browser { id: browser; anchors.fill: parent; host: root; visible: root.tab < 2 }
+                        CompatibilityView { id: compatibilityView; anchors.fill: parent; host: root; visible: root.tab === 7 }
                         Workspace { id: workspaceView; anchors.fill: parent; host: root; visible: root.tab === 5 }
                         SetupView { id: setupView; objectName: "setupView"; anchors.fill: parent; host: root; visible: root.tab === 6 }
                         Tools { id: toolsView; anchors.fill: parent; host: root; visible: root.tab === 4 }
@@ -937,6 +946,7 @@ Item {
                         ActionButton { id: detailBack; theme: root.theme; text: "Back"; onClicked: root.cancelDialog() }
                     }
                     Controls.ScrollView {
+                        id: detailScroll
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         contentWidth: availableWidth
@@ -944,11 +954,12 @@ Item {
                         ColumnLayout {
                             width: parent.width
                             spacing: root.theme.space(14)
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? (root.detailRow.description || root.detailRow.integrity || "") : "" }
-                            Label { theme: root.theme; text: "Source"; font.bold: true }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.displayPath(root.detailRow.path || root.detailRow.source) : ""; color: root.theme.accent }
+                            Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab !== 7; text: root.detailRow ? (root.detailRow.description || root.detailRow.integrity || "") : "" }
+                            Label { theme: root.theme; visible: root.tab !== 7; text: "Source"; font.bold: true }
+                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.displayPath(root.detailRow.path || root.detailRow.source) : ""; color: root.tab === 7 ? root.secondaryText : root.theme.accent; wrapMode: Text.Wrap }
                             Label {
                                 theme: root.theme
+                                visible: root.tab !== 7
                                 Layout.fillWidth: true
                                 text: {
                                     const row = root.detailRow
@@ -960,7 +971,8 @@ Item {
                                 color: root.secondaryText
                             }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.errors ? root.detailRow.errors.join("\n\n") : ""; color: root.theme.urgent }
-                            SkillNotes { theme: root.theme; Layout.fillWidth: true; source: root.detailRow }
+                            Findings { theme: root.theme; Layout.fillWidth: true; report: root.detailRow }
+                            SkillNotes { theme: root.theme; Layout.fillWidth: true; source: root.detailRow && !root.detailRow.findings ? root.detailRow : null }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.busy && !!root.detailRow && !!root.detailRow.referencesPending; text: "Checking references…"; color: root.secondaryText }
                             Label { theme: root.theme; objectName: "detailIssues"; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow ? root.assignmentIssueText(root.detailRow) : ""; color: root.theme.urgent }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1 && root.inventoryData.schemaVersion === 2; text: root.detailRow ? "Source ID: " + (root.detailRow.source_id || root.detailRow.id || "unknown") : ""; color: root.secondaryText }

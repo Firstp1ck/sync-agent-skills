@@ -98,6 +98,16 @@ Validation checks metadata and a bounded source tree without executing skill cod
 
 Limits per inspected tree: 32 MiB of regular-file data, 10,000 entries, and 32 levels. Frontmatter is limited to 64 KiB and the main Markdown file to 1 MiB. Aggregate batches can still consume substantial memory and I/O.
 
+### Checking a client
+
+Open **Compatibility**, choose a detected client and use **Needs review** to see the sources that need attention. Search matches skill names, paths, instructions and evidence. **Details** shows the relevant part of an instruction, the source line when available, what the app found and what to do next. A plugin manifest or a resource link can be the source of a finding without a corresponding line in the skill.
+
+The app checks discovered sources in batches of 32. **Available** means the local checks found no blocker. The app never launches the client or runs the skill to test loading, permissions or session tools. **Missing**, **Configuration needed**, **Incompatible** and **Unverified** count toward **Needs review**. For example, a standalone link cannot provide a Codex plugin's runtime. In Codex, the same skill still needs a session with access to that plugin.
+
+**Fallback available** identifies a documented alternative, such as local documentation and a search command. **Generated** identifies an output. Optional references and instructions specific to another operating system remain visible. A required use of the same reference takes precedence. The app recognizes explicit wording and a limited set of known layouts. Check the original instructions for requirements it may have missed.
+
+When the T3 setup skill's default registry is missing and a legacy package registry exists, **Preview migration** shows the source and destination. This check uses file metadata only. It leaves both paths untouched. An explicit registry override takes precedence.
+
 ### Reading skill compatibility notes
 
 Open **Details** to check references in a skill. The initial scan only identifies which skills contain references. **Validate** and the catalog and linking previews run the same checks. A reference can be optional or part of an example. The app checks up to 16 distinct references per skill and keeps successful checks visible. In the catalog preview, open **Details** for full paths and client settings. For batches, search also covers collapsed details.
@@ -125,11 +135,13 @@ For Pi, Claude and Codex environment variables, the app checks its own environme
 | Status | Meaning |
 | --- | --- |
 | Configured | The variable is set in the app's environment. |
-| Using default | The skill supplies a fallback. **Details** shows the path or type of fallback. |
+| Using default | The skill or the selected client supplies a fallback. **Details** shows the path or type of fallback. |
 | Unknown | The app can't tell whether you need to set the variable. |
 | Missing | The skill explicitly requires the variable and the app found no fallback. |
 
 The app recognizes simple shell expressions such as `${PI_MODE:-quiet}` and `${PI_MODE:?required}`, explicit requirements, and some documented defaults. For example, when a skill offers `~/.pi/agent/` as an alternative to `$PI_CODING_AGENT_DIR`, the app checks that it can read the folder. This check reads the instructions without running the skill.
+
+For a [Codex location](https://developers.openai.com/codex/config-advanced/), the app recognizes the internal `~/.codex` default when the folder is accessible. Shell commands that expand `$CODEX_HOME` still need the variable or a shell fallback.
 
 For `disable-model-invocation: true`, the notes describe documented behavior. They do not test the installed client or change its settings.
 

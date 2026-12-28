@@ -51,6 +51,20 @@ class CodexPluginTests(Sandbox):
         storage.apply(manager.remove(self.ctx, ["Spreadsheets"]))
         self.assertEqual((skill / "SKILL.md").read_bytes(), original)
 
+    def test_compatibility_uses_enabled_legacy_plugin_roots(self):
+        from omarchy_skills.gui import Bridge
+        _, plugin, _ = self.configure()
+        (plugin / ".codex-plugin").rename(plugin / ".claude-plugin")
+        skill = self.skill(plugin / "skills/a/b/c/d/e/f/book", "book")
+        bridge = Bridge(self.ctx)
+        self.addCleanup(bridge.close)
+        request = {"action": "compatibility", "paths": [str(skill / "SKILL.md")], "client": "pi"}
+        report, = bridge.handle(request)["compatibility"]
+        self.assertEqual(report["status"], "Incompatible")
+        self.assertIn(".claude-plugin", report["findings"][0]["instruction"])
+        (self.ctx.codex / "config.toml").write_text("")
+        self.assertNotEqual(bridge.handle(request)["compatibility"][0]["status"], "Incompatible")
+
     def test_disabled_plugin_not_claimed_as_discovered(self):
         self.configure(enabled=False)
         self.assertFalse(discover(self.ctx).skills)
