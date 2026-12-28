@@ -9,8 +9,9 @@ from pathlib import Path
 
 from .common import (Context, SkillError, TOOLS, digest, exists, file_node, json_node,
                      node_bytes, snapshot, symlink_node)
-from .skills import SkillSource, check_existing_name, check_name, discover, inspect_source
+from .skills import COMPATIBILITY_NOTICE, SkillSource, check_existing_name, check_name, check_topics, discover, inspect_source
 from .storage import Plan
+from .compatibility import PiToolIndex
 
 
 def state(ctx: Context) -> dict:
@@ -204,7 +205,7 @@ def _deploy(plan: Plan, source: SkillSource, record: dict, tools: list[str]):
 
 def _warnings(plan: Plan, source: SkillSource):
     for warning in source.warnings:
-        if warning.startswith("Compatibility is unverified."):
+        if warning == COMPATIBILITY_NOTICE:
             if warning not in plan.warnings:
                 plan.warnings.append(warning)
         else:
@@ -217,9 +218,10 @@ def share(ctx: Context, sources: list[Path], tools: list[str], alias: str | None
     if not sources or not tools or not set(tools).issubset(TOOLS):
         raise SkillError("Select local skills and one or more supported tools")
     plan, data = new_plan(ctx, "Link unchanged skills")
+    pi_tools = PiToolIndex(ctx)
     seen = {}
     for path in sources:
-        source = inspect_source(_source_path(ctx, path, data), tools)
+        source = inspect_source(_source_path(ctx, path, data), tools, review_home=ctx.home, pi_tools=pi_tools)
         if alias and alias != source.name:
             raise SkillError("Aliases are not supported: linking preserves original skill names and content")
         if source.name in seen:
@@ -263,10 +265,11 @@ def sync(ctx: Context, names: list[str], tools: list[str]) -> Plan:
     if not tools or not set(tools).issubset(TOOLS):
         raise SkillError("Select supported target tools")
     plan, data = new_plan(ctx, "Link catalog skills")
+    pi_tools = PiToolIndex(ctx)
     for name in _selected(data, names):
         record = data["skills"][name]
         _linked_record(record, name)
-        source = inspect_source(Path(record["source"]), tools)
+        source = inspect_source(Path(record["source"]), tools, review_home=ctx.home, pi_tools=pi_tools)
         if source.name != name or source.kind != record["source_kind"]:
             raise SkillError(f"Source identity changed for {name}; unlink the old entry and select the original source again")
         _guard_source(plan, source)
@@ -279,10 +282,11 @@ def sync(ctx: Context, names: list[str], tools: list[str]) -> Plan:
 
 def update(ctx: Context, names: list[str]) -> Plan:
     plan, data = new_plan(ctx, "Recheck linked sources")
+    pi_tools = PiToolIndex(ctx)
     for name in _selected(data, names):
         record = data["skills"][name]
         _linked_record(record, name)
-        source = inspect_source(Path(record["source"]), list(record["targets"]))
+        source = inspect_source(Path(record["source"]), list(record["targets"]), review_home=ctx.home, pi_tools=pi_tools)
         if source.name != name or source.kind != record["source_kind"]:
             raise SkillError(f"Source identity changed for {name}; unlink the old entry and select the original source again")
         _guard_source(plan, source)
@@ -356,6 +360,7 @@ def _legacy_inventory(ctx: Context, sources: list[Path] | None = None) -> dict:
         warnings, description = [], ""
         linked_targets, link_issues = [], {}
         source_identity = None
+        source = None
         mode = record.get("mode", "copy")
         status = "legacy copy"
         if mode == "link":
@@ -370,6 +375,7 @@ def _legacy_inventory(ctx: Context, sources: list[Path] | None = None) -> dict:
                 source_identity = source.file.resolve(strict=True)
             except (SkillError, OSError, ValueError, RuntimeError) as exc:
                 status = "needs attention"
+                source = None
                 warnings = [str(exc)]
                 link_issues = {tool: str(exc) for tool in record["targets"]}
             if source_identity is not None:
@@ -389,6 +395,9 @@ def _legacy_inventory(ctx: Context, sources: list[Path] | None = None) -> dict:
             warnings = ["Legacy copied entry: no automatic conversion. Remove unchanged managed copies explicitly, then link the original source."]
         result["library"].append({"name": name, "source": record["source"], "description": description,
                                   "mode": mode, "integrity": status, "warnings": warnings,
+                                  "referencesPending": bool(source and source.references_pending),
+                                  "warningTopics": source.warning_topics if source else [],
+                                  "checkTopics": check_topics(source.checks, warnings) if source else [],
                                   "owned_targets": list(record["targets"]),
                                   "linked_targets": sorted(linked_targets), "link_issues": link_issues,
                                   "link_integrity": status})
@@ -403,7 +412,13 @@ def _legacy_inventory(ctx: Context, sources: list[Path] | None = None) -> dict:
                 priority = {"": 0, "linked": 1, "source changed": 2, "source renamed": 3, "needs attention": 4}
                 if priority.get(status, 0) > priority.get(row["link_integrity"], 0):
                     row["link_integrity"] = status
-                row["warnings"] = list(dict.fromkeys([*row["warnings"], *warnings]))
+                # Discovery checks the policy when Details opens. Keep link
+                # diagnostics without mixing in a second, older policy result.
+                inherited = warnings
+                if source and row.get("manualPolicyPending"):
+                    pending = {check.detail for check in source.checks if not check.manual_use}
+                    inherited = [note for note in warnings if note not in pending]
+                row["warnings"] = list(dict.fromkeys([*row["warnings"], *inherited]))
     result["policy_operations"] = [{"id": p["id"], "tool": p["tool"], "names": p["names"]} for p in data["policies"]]
     return result
 

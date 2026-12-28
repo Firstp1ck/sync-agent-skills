@@ -10,7 +10,7 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name == "yaml":
         print("SyncAgentSkills requires the python-yaml package. See README.md; nothing was installed automatically.", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(78)
     raise
 
 raise SystemExit(main())

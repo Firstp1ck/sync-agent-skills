@@ -17,8 +17,9 @@ Controls.ScrollView {
         let flick = view.contentItem as Flickable
         if (!flick) return
         let y = item.mapToItem(flick.contentItem, 0, 0).y
-        if (y < flick.contentY) flick.contentY = y
-        else if (y + item.height > flick.contentY + flick.height) flick.contentY = Math.min(flick.contentHeight - flick.height, y + item.height - flick.height)
+        let room = view.theme.space(view.theme.inset)
+        if (y - room < flick.contentY) flick.contentY = Math.max(0, y - room)
+        else if (y + item.height + room > flick.contentY + flick.height) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y + item.height + room - flick.height))
     }
     ColumnLayout {
         width: parent.width

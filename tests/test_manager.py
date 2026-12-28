@@ -275,6 +275,57 @@ class SafetyTests(Sandbox):
 
 
 class DiscoveryTests(Sandbox):
+    def test_synced_skills_ignore_replacements_and_trash_without_merging_originals(self):
+        root = self.home / ".claude/skills"
+        synced = root / "synced/account"
+        originals = [self.skill(synced / "demo"), self.skill(self.ctx.codex / "skills/.system/demo")]
+        self.skill(synced / ".staging/123/.replaced-123-abc")
+        self.skill(synced / ".replaced-456-def")
+        self.skill(root / ".trash/deleted/demo")
+        before = snapshot(self.home)
+        result = discover(self.ctx)
+        self.assertCountEqual([row["path"] for row in result.skills], [str(p / "SKILL.md") for p in originals])
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_project_and_collection_scans_skip_artifacts_before_depth_limit(self):
+        project = self.home / "project"
+        ctx = Context(self.home, self.ctx.config, self.ctx.data, project)
+        root = project / ".agents/skills"
+        for folder in (".Trash-1000", ".Trashes", ".git", ".hg", ".svn", ".cache", ".venv",
+                       "__MACOSX", "node_modules", ".omarchy-skills-" + "a" * 32,
+                       ".omarchy-skills-recovery-" + "b" * 32):
+            self.skill(root / folder / "demo")
+        self.skill(root / ".staging" / ("nested/" * 40) / "demo")
+        self.skill(root / ".team/staging", "staging")
+        collection = self.home / ".cache/collection"
+        self.skill(collection / ".trash/old")
+        self.skill(collection / "trash", "trash")
+        result = discover(ctx, [collection])
+        self.assertFalse(any("limit" in warning for warning in result.warnings))
+        self.assertEqual([row["name"] for row in result.skills], ["staging", "trash"])
+
+    def test_symlinks_to_discarded_copies_and_linked_package_sources(self):
+        root = self.ctx.pi / "skills"
+        old = self.skill(root / ".trash/demo")
+        staged = self.skill(self.home / "other/.staging/demo")
+        (root / "alias").symlink_to(old)
+        (root / "standalone.md").symlink_to(staged / "SKILL.md")
+        (root / "wrapper").mkdir()
+        (root / "wrapper/SKILL.md").symlink_to(old / "SKILL.md")
+        live = self.skill(self.home / ".cache/node_modules/package/skills/demo")
+        (root / "live").symlink_to(live)
+        self.assertEqual([row["path"] for row in discover(self.ctx).skills], [str(root / "live/SKILL.md")])
+        self.assertEqual(len(discover(self.ctx, [old]).skills), 2)
+
+    def test_scoped_pi_packages_skip_hidden_installs_and_nested_dependencies(self):
+        scope = self.ctx.pi / "npm/node_modules/@test"
+        for package in (scope / "live", scope / ".live-old"):
+            self.skill(package / "skills/demo")
+            self.skill(package / "node_modules/dependency/skills/demo")
+            (package / "package.json").write_text(json.dumps({"pi": {"skills": ["**/SKILL.md"]}}))
+        result = discover(self.ctx)
+        self.assertEqual([row["path"] for row in result.skills], [str(scope / "live/skills/demo/SKILL.md")])
+
     def test_shared_root_maps_to_four_tools(self):
         self.skill(self.home / ".agents/skills/demo")
         item = discover(self.ctx).skills[0]

@@ -15,6 +15,14 @@ from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTi
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 32 * 1024 * 1024
 READ_CHUNK = 64 * 1024
+MISSING_YAML = 78
+START = f"""
+import importlib.util, sys
+if importlib.util.find_spec("yaml") is None:
+    raise SystemExit({MISSING_YAML})
+from omarchy_skills.gui import main
+raise SystemExit(main())
+"""
 
 
 def runtime_failure_details(value):
@@ -78,7 +86,7 @@ class DesktopBackend(QObject):
         self._resetting = False
         self._process = QProcess(self)
         self._process.setProgram(sys.executable if command is None else command[0])
-        args = ["-c", "from omarchy_skills.gui import main; raise SystemExit(main())"]
+        args = ["-c", START]
         self._process.setArguments((args + (["--demo"] if demo else [])) if command is None else command[1:])
         environment = QProcessEnvironment.systemEnvironment()
         package_root = str(Path(__file__).resolve().parent.parent)
@@ -235,7 +243,10 @@ class DesktopBackend(QObject):
         self._buffer.clear()
         self._broken = False
         self._set_busy(False)
-        if interrupted or (code != 0 and not self._stopping and not self._resetting):
+        if code == MISSING_YAML and not self._stopping:
+            self.failed.emit(f"PyYAML is missing for {self._process.program()}. Install python-yaml (Arch), or run pip install 'PyYAML>=6,<7' "
+                             "in the app's virtual environment. Then press Recheck. Nothing was changed.")
+        elif interrupted or (code != 0 and not self._stopping and not self._resetting):
             self.failed.emit("Backend stopped before a confirmed response. If an apply was interrupted, review recovery before making changes.")
         if self._stopping:
             self.stopped.emit()

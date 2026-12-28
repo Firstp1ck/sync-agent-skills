@@ -23,9 +23,11 @@ class CodexPluginTests(Sandbox):
         return market, plugin, skill
 
     def test_enabled_local_plugin_found_with_original_case_and_no_writes(self):
-        _, _, skill = self.configure()
+        _, plugin, skill = self.configure()
+        self.skill(plugin / "skills/.trash/old")
         before = snapshot(self.home)
         result = discover(self.ctx)
+        self.assertEqual([entry["path"] for entry in result.skills], [str(skill / "SKILL.md")])
         item = next(s for s in result.skills if s["name"] == "Spreadsheets")
         self.assertEqual(item["tools"], ["codex"])
         self.assertFalse(item["errors"])
@@ -48,6 +50,20 @@ class CodexPluginTests(Sandbox):
         storage.apply(manager.update(self.ctx, ["Spreadsheets"]))
         storage.apply(manager.remove(self.ctx, ["Spreadsheets"]))
         self.assertEqual((skill / "SKILL.md").read_bytes(), original)
+
+    def test_compatibility_uses_enabled_legacy_plugin_roots(self):
+        from omarchy_skills.gui import Bridge
+        _, plugin, _ = self.configure()
+        (plugin / ".codex-plugin").rename(plugin / ".claude-plugin")
+        skill = self.skill(plugin / "skills/a/b/c/d/e/f/book", "book")
+        bridge = Bridge(self.ctx)
+        self.addCleanup(bridge.close)
+        request = {"action": "compatibility", "paths": [str(skill / "SKILL.md")], "client": "pi"}
+        report, = bridge.handle(request)["compatibility"]
+        self.assertEqual(report["status"], "Incompatible")
+        self.assertIn(".claude-plugin", report["findings"][0]["instruction"])
+        (self.ctx.codex / "config.toml").write_text("")
+        self.assertNotEqual(bridge.handle(request)["compatibility"][0]["status"], "Incompatible")
 
     def test_disabled_plugin_not_claimed_as_discovered(self):
         self.configure(enabled=False)

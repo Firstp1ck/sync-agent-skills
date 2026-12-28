@@ -12,8 +12,9 @@ ColumnLayout {
         let flick = scrollView.contentItem as Flickable
         if (!flick) return
         let y = item.mapToItem(flick.contentItem, 0, 0).y
-        if (y < flick.contentY) flick.contentY = y
-        else if (y + item.height > flick.contentY + flick.height) flick.contentY = Math.min(flick.contentHeight - flick.height, y + item.height - flick.height)
+        let room = view.theme.space(view.theme.inset)
+        if (y - room < flick.contentY) flick.contentY = Math.max(0, y - room)
+        else if (y + item.height + room > flick.contentY + flick.height) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y + item.height + room - flick.height))
     }
     readonly property var theme: host.theme
     spacing: theme.space(8)
@@ -37,7 +38,6 @@ ColumnLayout {
             Layout.fillWidth: true
             color: chosen ? view.theme.selectedFillFor(view.theme.foreground, view.theme.accent) : view.theme.normalFillFor(view.theme.foreground, view.theme.accent)
             radius: view.theme.cornerRadius
-            border.color: chosen ? view.theme.accent : view.theme.border
             ColumnLayout {
                 id: entry
                 anchors.left: parent.left
@@ -50,7 +50,8 @@ ColumnLayout {
                     objectName: "environment-" + environment.spec.instance_id
                     Layout.fillWidth: true
                     leftAlign: true
-                    text: (environment.chosen ? "☑  " : "☐  ") + environment.spec.client + " · " + environment.spec.instance_id
+                    check: true
+                    text: environment.spec.client + " · " + environment.spec.instance_id
                     primary: environment.chosen
                     Accessible.role: Accessible.CheckBox
                     Accessible.name: environment.spec.client + " · " + environment.spec.instance_id
@@ -64,9 +65,9 @@ ColumnLayout {
                 Label { theme: view.theme; Layout.fillWidth: true; text: "Host: " + environment.spec.host + " · Profile: " + environment.modelData.profile + " · " + environment.spec.scope + " scope · " + environment.spec.mode; color: view.host.secondaryText; font.pixelSize: view.theme.font.bodySmall }
                 Label { theme: view.theme; Layout.fillWidth: true; text: "Availability: " + environment.modelData.availability + " · " + (environment.modelData.configured ? "configured" : "candidate") + "\n" + (environment.modelData.membership_reasons || []).join("; "); color: view.host.secondaryText; font.pixelSize: view.theme.font.caption }
                 Label { theme: view.theme; Layout.fillWidth: true; visible: environment.modelData.availability !== "local"; text: environment.modelData.availability === "cloud" ? "Account integration needs a supported product interface. Local links do not synchronize this account." : environment.modelData.availability === "manual" ? "Manual integration: client roots and controls require a supported interface." : "Runtime unavailable. Retained configuration is not proof of an installed, working client."; color: view.host.secondaryText; font.pixelSize: view.theme.font.caption }
-                Label { theme: view.theme; Layout.fillWidth: true; text: "Link capability: " + view.host.capability(environment.modelData, "link").status + " · " + view.host.capability(environment.modelData, "link").reason; color: view.host.secondaryText; font.pixelSize: view.theme.font.caption }
+                Label { theme: view.theme; Layout.fillWidth: true; visible: view.host.capability(environment.modelData, "link").status !== "candidate"; text: "Link capability: " + view.host.capability(environment.modelData, "link").status + " · " + view.host.capability(environment.modelData, "link").reason; color: view.host.secondaryText; font.pixelSize: view.theme.font.caption }
                 Label { theme: view.theme; Layout.fillWidth: true; visible: view.host.tab === 1 && !view.nativeMode; text: view.host.attachmentText(environment.spec.instance_id); color: view.theme.accent; font.pixelSize: view.theme.font.caption }
-                Label { theme: view.theme; Layout.fillWidth: true; text: (view.nativeMode ? "Native qualification: " + view.host.nativeQualification(environment.spec.instance_id) : "Native activation: review from Library · " + view.host.capability(environment.modelData, "native-disable").reason) + "\nRuntime profile unavailable here · " + view.host.capability(environment.modelData, "runtime-profile").reason; color: view.host.secondaryText; font.pixelSize: view.theme.font.caption }
+                Label { theme: view.theme; Layout.fillWidth: true; visible: view.nativeMode; text: "Native qualification: " + view.host.nativeQualification(environment.spec.instance_id); color: view.host.secondaryText; font.pixelSize: view.theme.font.caption }
                 Label { theme: view.theme; Layout.fillWidth: true; visible: view.nativeMode; text: view.nativeMode ? view.host.nativeStatus(view.host.nativeSourceId, environment.spec.instance_id) : ""; color: view.theme.accent; font.pixelSize: view.theme.font.bodySmall }
                 Label { theme: view.theme; Layout.fillWidth: true; visible: view.nativeMode; text: view.nativeMode ? view.host.nativeExposure(view.host.nativeSourceId, environment.spec.instance_id) : ""; color: view.host.secondaryText; font.pixelSize: view.theme.font.caption }
             }

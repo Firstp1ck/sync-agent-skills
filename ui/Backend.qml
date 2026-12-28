@@ -119,7 +119,8 @@ Item {
             root.queued = ""
             root.busy = false
             root.protocolBroken = false
-            if (interrupted || code !== 0) root.failed("Backend stopped before a confirmed response. Check Python 3.11+ and python-yaml. If an apply was interrupted, review recovery before making changes.")
+            if (code === 78) root.failed("PyYAML is missing. Install python-yaml, then press Recheck. Nothing was changed.")
+            else if (interrupted || code !== 0) root.failed("Backend stopped before a confirmed response. Check Python 3.11+ and python-yaml. If an apply was interrupted, review recovery before making changes.")
         }
     }
 }

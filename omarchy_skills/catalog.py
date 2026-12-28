@@ -10,9 +10,10 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import environments as envs, manager
-from .common import Context, SkillError, digest, json_node, node_bytes, snapshot, symlink_node
+from .common import Context, SkillError, digest, file_node, json_node, node_bytes, read_bytes, snapshot, symlink_node
 from .paths import SkillRoot, resolve_skill_root
-from .skills import check_existing_name, discover, inspect_source
+from .compatibility import PiToolIndex
+from .skills import COMPATIBILITY_NOTICE, check_existing_name, check_topics, discover, inspect_source
 from .storage import Plan, entry_identity
 
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -265,6 +266,39 @@ class CatalogPlan(Plan):
         self.environ = dict(environ) if environ is not None else None
         self.registry = envs.detect(ctx, instances=instances, environ=self.environ) if registry else None
         self._preflight_checks = 0
+        self.catalog_sources = []
+        self.catalog_ids = []
+        self.pi_tools = PiToolIndex(ctx)
+
+    def select_catalog(self, indices):
+        """Narrow the original catalog-only snapshot without rescanning or changing its guards."""
+        if (not self.catalog_ids or len(self.changes) != 1
+                or self.changes[0].path != self.ctx.state / "state.json"):
+            raise SkillError("Select sources in a catalog-only preview")
+        if (not isinstance(indices, list) or not 0 < len(indices) <= len(self.catalog_ids)
+                or any(type(i) is not int or not 0 <= i < len(self.catalog_ids) for i in indices)
+                or indices != sorted(set(indices))):
+            raise SkillError("Select distinct sources from this preview")
+        if len(indices) == len(self.catalog_ids):
+            return self
+        change = copy.copy(self.changes[0])
+        before = json.loads(node_bytes(change.before))
+        after = json.loads(node_bytes(change.after))
+        selected = set(indices)
+        for i, source_id in enumerate(self.catalog_ids):
+            if i in selected:
+                continue
+            if source_id in before["sources"]:
+                after["sources"][source_id] = before["sources"][source_id]
+            else:
+                del after["sources"][source_id]
+        validate(self.ctx, after)
+        change.after = json_node(after)
+        plan = copy.copy(self)
+        plan.changes = [] if change.after == change.before else [change]
+        plan.catalog_sources = [self.catalog_sources[i] for i in indices]
+        plan.catalog_ids = [self.catalog_ids[i] for i in indices]
+        return plan
 
     def verify_roots(self):
         super().verify_roots()
@@ -283,6 +317,13 @@ class CatalogPlan(Plan):
 
     def preview(self):
         value = super().preview()
+        if self.catalog_sources:
+            # Older views read compatibilityWarnings. Keep that fallback, but
+            # exclude its contents from general warnings to stay within the bridge limit.
+            compatibility = set(value["compatibilityWarnings"])
+            value["warnings"] = [note for note in value["warnings"] if note not in compatibility]
+            value["catalogSources"] = self.catalog_sources
+            value["catalogNotices"] = [note for note in value["warnings"] if note != COMPATIBILITY_NOTICE]
         if self.registry is not None:
             value.update(environmentSnapshot=self.registry.as_dict(), environmentFingerprint=self.registry.fingerprint)
         value.update(runtimeVerification="not verified", activation="unchanged")
@@ -340,7 +381,7 @@ def _selection(data, source_ids):
 def _inspect(plan, record):
     if record["kind"] == "legacy-copy":
         raise SkillError("Legacy copies require explicit cleanup; no automatic conversion")
-    source = inspect_source(Path(record["path"]))
+    source = inspect_source(Path(record["path"]), review_home=plan.ctx.home, pi_tools=plan.pi_tools)
     canonical = str(source.directory if source.kind == "directory" else source.file.resolve(strict=True))
     if source.name != record["name"] or source.kind != record["kind"] or canonical != record["canonical"]:
         raise SkillError("Source identity changed; retire it explicitly and select the new original")
@@ -349,6 +390,40 @@ def _inspect(plan, record):
     manager._warnings(plan, source)
     record["hash"] = source.fingerprint
     return source
+
+
+def _catalog_source(source, added):
+    notes = [note for note in source.warnings if note != COMPATIBILITY_NOTICE]
+    row = {"name": source.name, "path": str(source.file), "added": added, "notes": notes}
+    if source.warning_topics:
+        row["warningTopics"] = source.warning_topics
+    if source.checks:
+        row["manualUse"] = any(check.manual_use for check in source.checks)
+        groups = {}
+        expanded = {}
+        for check in source.checks:
+            group = groups.setdefault(check.label, {"label": check.label, "items": [], "attention": check.attention})
+            group["items"].append(check.value)
+            for label, value in check.rows.items():
+                # Use the existing detail items as filter keys. A second copy
+                # of every path can exceed the desktop response limit.
+                state = check.label if check.references else None
+                group = expanded.setdefault((label, state), {"label": label, "items": [], "attention": check.attention})
+                if state:
+                    group["referenceState"] = state
+                group["items"].extend(check.references or (value,))
+                if check.line:
+                    group.setdefault("lines", []).append(check.line)
+                if check.migration:
+                    group["migration"] = {"from": check.migration[0], "to": check.migration[1]}
+                if state in ("Using default", "Pi source match", "Fallback available", "Configuration needed",
+                             "Optional", "Generated", "Not applicable", "Unverified"):
+                    group.setdefault("displayItems", []).append(value)
+        row["overview"] = sorted(groups.values(), key=lambda group: not group["attention"])
+        row["details"] = list(expanded.values())
+        details = {check.detail for check in source.checks}
+        row["otherNotes"] = [note for note in notes if note not in details]
+    return row
 
 
 def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
@@ -374,7 +449,8 @@ def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
         source = inspect_source(logical)
         canonical = str(source.directory if source.kind == "directory" else source.file.resolve(strict=True))
         record = next((value for value in data["sources"].values() if value["canonical"] == canonical and value["kind"] == source.kind), None)
-        if record is None:
+        added = record is None
+        if added:
             source_id = "src_" + uuid.uuid4().hex
             record = {"name": source.name, "path": str(source.file), "canonical": canonical, "kind": source.kind,
                       "hash": source.fingerprint, "provenance": [], "adapter": None}
@@ -388,27 +464,84 @@ def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
         source_id = next(key for key, value in data["sources"].items() if value is record)
         if source_id not in registered:
             registered.append(source_id)
+            if environment_ids is None:
+                # Group by the resolved source, since different originals can share a name.
+                plan.catalog_sources.append(_catalog_source(source, added))
+                plan.catalog_ids.append(source_id)
             for environment_id in dict.fromkeys(environment_ids or []):
                 _attach_one(plan, data, source_id, record, source, environment_id)
-    plan.warnings.append("Registration retains originals without deploying or executing them. Future linked edits remain live.")
-    return _finish(plan, data)
+    _finish(plan, data)
+    if environment_ids is not None:
+        plan.warnings.append("Registration retains originals without deploying or executing them. Future linked edits remain live.")
+    elif plan.changes:
+        plan.warnings.insert(0, "Saves paths only. No skills are copied, linked or run.")
+    return plan
 
 
-def _candidate(plan, environment_id):
-    environment = next((item for item in plan.registry.configured_local if item.spec.instance_id == environment_id), None)
+def _destination(ctx, registry, environment_id):
+    environment = next((item for item in registry.configured_local if item.spec.instance_id == environment_id), None)
     if environment is None or environment.spec.client not in LINK_CLIENTS or environment.availability in (envs.Availability.CLOUD, envs.Availability.MANUAL):
         raise SkillError(f"No supported local link destination for {environment_id}; account, remote, manual and T3 profiles require a separate adapter")
-    candidates = [root for root in environment.roots if root.destination_candidate and root.scope.value == plan.ctx.scope]
+    candidates = [root for root in environment.roots if root.destination_candidate and root.scope.value == ctx.scope]
     if not candidates:
         raise SkillError(f"No verified safe destination candidate for {environment_id}")
     candidate = candidates[0]
     if candidate.evidence.error:
         raise SkillError(f"Unreadable destination evidence for {environment_id}")
-    root = resolve_skill_root(candidate.evidence.path, plan.ctx.project or plan.ctx.home)
-    _scope_root(plan.ctx, root)
+    root = resolve_skill_root(candidate.evidence.path, ctx.project or ctx.home)
+    _scope_root(ctx, root)
+    return root
+
+
+def _candidate(plan, environment_id):
+    root = _destination(plan.ctx, plan.registry, environment_id)
     if root not in plan.roots:
         plan.roots.append(root)
     return root
+
+
+def _link_target(ctx, source_id, record, source):
+    if record["adapter"]:
+        return Path(record["adapter"]["path"])
+    return source.directory if source.kind == "directory" else ctx.state / "adapters" / source_id
+
+
+def _is_origin(registry, environment_id, source, root):
+    if source.kind == "directory":
+        return root.physical / source.name == source.directory
+    environment = next(item for item in registry.configured_local if item.spec.instance_id == environment_id)
+    return environment.spec.client in (envs.Client.PI, envs.Client.OMP) and source.directory == root.physical
+
+
+def _is_equivalent(source, target, destination, current):
+    if current["kind"] == "symlink":
+        return destination.resolve(strict=False) == target.resolve(strict=False)
+    return source.kind == "directory" and current["kind"] == "dir" and manager.content_digest(current) == manager.content_digest(source.tree)
+
+
+def _verify_assignment(ctx, registry, data, binding, source):
+    """Raise unless the client's current skill folder still provides this source. Reads only."""
+    environment_id, source_id = binding["environment_id"], binding["source_id"]
+    record = data["sources"][source_id]
+    root = _destination(ctx, registry, environment_id)
+    destination = root.physical / record["name"]
+    if binding["deployment_id"] is not None:
+        deployment = data["deployments"][binding["deployment_id"]]
+        if Path(deployment["path"]) != destination:
+            raise SkillError(f"Owned destination root changed; the client now uses {root.logical}")
+        if deployment["kind"] == "legacy-copy":
+            manager._check_owned(destination, deployment["hash"])
+        return
+    if _is_origin(registry, environment_id, source, root):
+        return
+    current = snapshot(destination, links=True)
+    if current is None:
+        raise SkillError(f"The skill is no longer in the client's skill folder: {destination}")
+    if not _is_equivalent(source, _link_target(ctx, source_id, record, source), destination, current):
+        raise SkillError(f"The unowned entry no longer matches the original: {destination}")
+    # Equal link text can still dangle or lead elsewhere from another folder.
+    if digest(file_node(read_bytes((destination / "SKILL.md").resolve(strict=True), 1024 * 1024))) != source.entry_hash:
+        raise SkillError(f"The unowned entry does not lead to the original instructions: {destination}")
 
 
 def _scope_root(ctx, root):
@@ -472,12 +605,8 @@ def _attach_one(plan, data, source_id, record, source, environment_id):
     for binding in data["bindings"].values():
         if binding["environment_id"] == environment_id and binding["source_id"] != source_id and binding["intent"] == "on" and data["sources"][binding["source_id"]]["name"] == source.name:
             raise SkillError("Same-name source collision in selected environment; detach the other source first")
-    target = source.directory if source.kind == "directory" else plan.ctx.state / "adapters" / source_id
-    if record["adapter"]:
-        target = Path(record["adapter"]["path"])
-    origin = source.kind == "directory" and destination == source.directory
-    selected_environment = next(item for item in plan.registry.configured_local if item.spec.instance_id == environment_id)
-    origin = origin or (source.kind == "standalone" and selected_environment.spec.client in (envs.Client.PI, envs.Client.OMP) and source.directory == root.physical)
+    target = _link_target(plan.ctx, source_id, record, source)
+    origin = _is_origin(plan.registry, environment_id, source, root)
     if destination.is_relative_to(source.directory) and not origin:
         raise SkillError("A destination inside its source would create a resource cycle")
     deployment = next(((key, item) for key, item in data["deployments"].items() if item["path"] == str(destination)), None)
@@ -493,9 +622,7 @@ def _attach_one(plan, data, source_id, record, source, environment_id):
     elif not origin:
         current = snapshot(destination, links=True)
         if current is not None:
-            equivalent = (current["kind"] == "symlink" and destination.resolve(strict=False) == target.resolve(strict=False))
-            equivalent = equivalent or (source.kind == "directory" and current["kind"] == "dir" and manager.content_digest(current) == manager.content_digest(source.tree))
-            if not equivalent:
+            if not _is_equivalent(source, target, destination, current):
                 raise SkillError(f"Unowned destination collision; originals and entries remain unchanged: {destination}")
             exposure = "borrowed"
             _guard_entry(plan, destination)
@@ -758,8 +885,10 @@ def inventory(ctx, extra=None, *, instances=(), environ=None):
             discovered_files.setdefault(str(path.resolve(strict=True)), []).append(item)
         except (OSError, RuntimeError, ValueError):
             pass
+    # Clients that are not installed cannot use an assignment, so their folders stay unread.
+    installed = {item.spec.instance_id for item in registry.configured_local if item.availability is envs.Availability.LOCAL}
     for source_id, record in data["sources"].items():
-        warnings, issues, linked_targets = [], {}, []
+        warnings, issues, linked_targets, assignment_issues, source = [], {}, [], {}, None
         status, description = "legacy copy" if record["kind"] == "legacy-copy" else "retained", ""
         if record["kind"] != "legacy-copy":
             try:
@@ -788,18 +917,32 @@ def inventory(ctx, extra=None, *, instances=(), environ=None):
                         issues[environment_id] = str(exc)
                         status = "needs attention"
             except (SkillError, OSError, RuntimeError, ValueError) as exc:
-                status = "needs attention"
+                status, source = "needs attention", None
                 warnings = [str(exc)]
                 issues = {binding["environment_id"]: str(exc) for binding in data["bindings"].values()
                           if binding["source_id"] == source_id and binding["deployment_id"] is not None}
         bindings = [value for value in discovered["bindings"] if value["source_id"] == source_id]
+        for binding in bindings:
+            environment_id = binding["environment_id"]
+            if binding["exposure"] == "detached" or environment_id not in installed or environment_id in issues:
+                continue
+            if source is None and record["kind"] != "legacy-copy":
+                assignment_issues[environment_id] = warnings[0]
+                continue
+            try:
+                _verify_assignment(ctx, registry, data, binding, source)
+            except (SkillError, OSError, RuntimeError, ValueError) as exc:
+                assignment_issues[environment_id] = str(exc)
         row = {"id": source_id, "source_id": source_id, "name": record["name"], "source": record["path"],
+               "referencesPending": bool(source and source.references_pending),
+               "warningTopics": source.warning_topics if source else [],
+               "checkTopics": check_topics(source.checks, warnings) if source else [],
                "description": description, "mode": "copy" if record["kind"] == "legacy-copy" else "link",
                "source_kind": record["kind"], "legacy_copy": record["kind"] == "legacy-copy",
                "integrity": status, "warnings": warnings, "provenance": record["provenance"],
                "owned_targets": sorted(binding["environment_id"] for binding in bindings if binding["deployment_id"]),
                "linked_targets": sorted(set(linked_targets)), "link_issues": issues, "link_integrity": status,
-               "bindings": bindings, "runtime_status": "not verified", "exposure": "unverified"}
+               "assignment_issues": assignment_issues, "bindings": bindings, "runtime_status": "not verified", "exposure": "unverified"}
         discovered["library"].append(row)
         candidates = discovered_directories if record["kind"] == "directory" else discovered_files
         for item in candidates.get(record["canonical"], []):

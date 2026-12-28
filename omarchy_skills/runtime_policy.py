@@ -180,14 +180,24 @@ def _instances(ctx):
     return node, data, tuple(catalog.spec_from_dict(value) for value in data["instances"].values())
 
 
+def default_launch(spec, resolved_profile):
+    """Whether an instance is a plain local Pi/OMP terminal launch without custom paths or reported runtime state."""
+    return (spec.client in (envs.Client.PI, envs.Client.OMP) and spec.host == "local" and spec.scope is envs.Scope.USER
+            and spec.mode in (envs.Mode.UNKNOWN, envs.Mode.TUI) and spec.profile in (None, "default")
+            and resolved_profile == "default" and not any((spec.config_root, spec.skill_roots, spec.config_files, spec.executable, spec.policy_store))
+            and spec.runtime == envs.RuntimeObservation())
+
+
+def launch_overrides(ctx, environ):
+    """Name the settings of this process that rule out every saved profile."""
+    return [key for key in OVERRIDES if environ.get(key)] or ([] if ctx.pi == ctx.home / ".pi/agent" else ["custom Pi folder"])
+
+
 def _shape(ctx, environment, environ):
     spec = environment.spec
     if ctx.project is not None or ctx.pi != ctx.home / ".pi/agent":
         raise ProfileBlocked("Saved runtime defaults support only the default local user scope")
-    if (spec.client not in (envs.Client.PI, envs.Client.OMP) or spec.host != "local" or spec.scope is not envs.Scope.USER
-            or spec.mode not in (envs.Mode.UNKNOWN, envs.Mode.TUI) or spec.profile not in (None, "default")
-            or environment.profile != "default" or any((spec.config_root, spec.skill_roots, spec.config_files, spec.executable, spec.policy_store))
-            or spec.runtime != envs.RuntimeObservation()):
+    if not default_launch(spec, environment.profile):
         raise ProfileBlocked(f"{spec.instance_id}: only independently qualified default Pi/OMP future TUI launches are supported; reported runtime flags, T3/RPC/ACP/print/JSON, custom launchers and stores cannot authorize edits")
     for key in OVERRIDES:
         if environ.get(key):
@@ -365,7 +375,7 @@ def availability(ctx, inventory, *, demo=False):
         except (SkillError, OSError, ValueError) as exc:
             reasons.append("Shared consumer inventory needs explicit inspection: " + str(exc))
     status = inventory.get("recovery", {})
-    return {**UNKNOWN, "candidates": candidates,
+    return {**UNKNOWN, "candidates": candidates, "launchOverrides": [] if demo else launch_overrides(ctx, os.environ),
             "recovery": {"available": status.get("status") == "external-recovery", "ready": False,
                          "retainedDispositions": copy.deepcopy(status.get("retainedDispositions", {})),
                          "reasons": ["Choose a trusted installed helper context and explicit field disposition"] if status.get("status") == "external-recovery" else []},

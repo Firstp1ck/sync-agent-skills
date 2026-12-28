@@ -7,20 +7,40 @@ ColumnLayout {
     id: view
     required property var host
     readonly property var theme: host.theme
-    readonly property var compatibilityNotes: host.preview ? (host.preview.compatibilityWarnings || []) : []
+    readonly property bool catalogOnly: host.previewOperation === "register" && !!host.preview && !!host.preview.catalogSources
+    readonly property var compatibilityNotes: host.preview && !catalogOnly ? (host.preview.compatibilityWarnings || []) : []
+    readonly property var notices: {
+        if (!host.preview) return []
+        const grouped = new Set(compatibilityNotes)
+        return (host.preview.warnings || []).filter(function(note) { return !grouped.has(note) })
+    }
     readonly property var activation: host.previewOperation === "native-activation" && host.preview && typeof host.preview.activation === "object" ? host.preview.activation : null
     readonly property var nativeCells: activation ? (activation.cells || []) : []
     readonly property int nativePageSize: 25
     readonly property var nativePage: nativeCells.slice(host.nativeReviewPage * nativePageSize, (host.nativeReviewPage + 1) * nativePageSize)
-    readonly property int changeCount: host.preview ? (host.preview.changes || []).length : 0
+    readonly property int changeCount: catalogOnly ? catalog.changes.length : host.preview ? (host.preview.changes || []).length : 0
+    readonly property bool selectionReady: !catalogOnly || (catalog.current && changeCount > 0)
+    function startCatalog() { if (catalogOnly) catalog.refreshSelection() }
+    function selectedCatalog(selection) { catalog.approved = selection }
     spacing: view.theme.space(14)
-    onVisibleChanged: if (visible) Qt.callLater(function() { if (view.visible) cancelButton.forceActiveFocus() })
-    RowLayout {
+    onVisibleChanged: if (visible) Qt.callLater(function() { if (view.visible) (view.catalogOnly ? footerCancel : cancelButton).forceActiveFocus() })
+    CatalogReview {
+        id: catalog
         Layout.fillWidth: true
-        Label { theme: view.theme; Layout.fillWidth: true; text: view.host.previewOperation === "recover" ? "Review strict recovery" : view.host.previewOperation === "reconcile" && view.host.preview && view.host.preview.resuming ? "Resume reconciliation" : view.host.preview ? view.host.preview.title : "Review changes"; font.pixelSize: view.theme.space(24); font.bold: true }
+        Layout.fillHeight: true
+        visible: view.catalogOnly
+        host: view.host
+        preview: view.catalogOnly ? view.host.preview : null
+        notices: view.catalogOnly && view.host.preview ? (view.host.preview.catalogNotices || view.notices) : []
+    }
+    RowLayout {
+        visible: !view.catalogOnly
+        Layout.fillWidth: true
+        Label { theme: view.theme; Layout.fillWidth: true; text: view.host.previewOperation === "recover" ? "Review strict recovery" : view.host.previewOperation === "reconcile" && view.host.preview && view.host.preview.resuming ? "Resume reconciliation" : view.host.preview ? view.host.preview.title : "Review changes"; color: view.theme.accent; font.pixelSize: view.theme.heading; font.bold: true }
         ActionButton { id: cancelButton; theme: view.theme; text: view.activation || view.host.runtimePreview ? "Back to choices" : "Cancel"; enabled: !view.host.busy; onClicked: view.host.returnFromPreview() }
     }
     Label { theme: view.theme;
+        visible: !view.catalogOnly
         Layout.fillWidth: true
         text: view.host.preview ? (view.host.previewOperation === "runtime-profile" ? "Whole saved profile update · shared across projects · awaiting approval"
             : view.host.previewOperation === "runtime-recovery" ? "Runtime field and filesystem recovery · awaiting approval"
@@ -29,6 +49,7 @@ ColumnLayout {
     }
     Controls.ScrollView {
         id: previewScroll
+        visible: !view.catalogOnly
         objectName: "previewScroll"
         Layout.fillWidth: true
         Layout.fillHeight: true
@@ -125,16 +146,34 @@ ColumnLayout {
                     }
                 }
             }
-            Label { theme: view.theme; width: parent.width; text: view.host.preview ? (view.host.preview.warnings || []).filter(function(note) { return view.compatibilityNotes.indexOf(note) < 0 }).join("\n\n") : ""; color: view.host.secondaryText; font.pixelSize: view.theme.font.bodySmall }
+            Label { theme: view.theme; width: parent.width; text: view.notices.join("\n\n"); color: view.host.secondaryText; font.pixelSize: view.theme.font.bodySmall }
         }
     }
     ColumnLayout {
         Layout.fillWidth: true
-        Label { theme: view.theme; Layout.fillWidth: true; text: view.activation && view.activation.ready === false ? "No apply token was issued. Return to the choices to request a new preview." : "Only this exact preview will be applied. Approval expires in five minutes."; color: view.host.secondaryText; font.pixelSize: view.theme.font.bodySmall }
+        Rule { theme: view.theme; Layout.fillWidth: true; visible: view.catalogOnly }
+        Label { theme: view.theme; Layout.fillWidth: true; visible: !view.catalogOnly; text: view.activation && view.activation.ready === false ? "No apply token was issued. Return to the choices to request a new preview." : "Only this exact preview will be applied. Approval expires in five minutes."; color: view.host.secondaryText; font.pixelSize: view.theme.font.bodySmall }
         Flow {
             Layout.fillWidth: true
             spacing: view.theme.space(7)
-            ActionButton { theme: view.theme; text: view.activation || view.host.runtimePreview ? "Back to choices" : "Cancel"; enabled: !view.host.busy; onClicked: view.host.returnFromPreview() }
+            Label {
+                theme: view.theme
+                objectName: "catalogApproval"
+                visible: view.catalogOnly
+                width: Math.max(1, parent.width - footerCancel.width - applyButton.width - parent.spacing * 2)
+                height: Math.max(implicitHeight, footerCancel.height)
+                verticalAlignment: Text.AlignVCenter
+                color: view.host.secondaryText
+                font.pixelSize: view.theme.font.bodySmall
+                text: !view.catalogOnly ? "" : !view.host.preview.changes.length ? "Nothing to update. Cancel to go back."
+                    : !catalog.checkedIndices.length ? "No sources checked. Check a source to include it."
+                    : !catalog.current ? "Updating selection…"
+                    : !view.changeCount ? "Checked sources are already up to date."
+                    : catalog.checkedIndices.length + " of " + catalog.sources.length + " checked"
+                      + (catalog.hiddenChecked ? " · " + catalog.hiddenChecked + " hidden by filters" : "")
+                      + " · 5 minutes from preview"
+            }
+            ActionButton { id: footerCancel; theme: view.theme; text: view.activation || view.host.runtimePreview ? "Back to choices" : "Cancel"; enabled: !view.host.busy; onClicked: view.host.returnFromPreview() }
             ActionButton {
                 theme: view.theme; objectName: "updateRuntimeRecoveryPreview"; text: "Request updated recovery preview"
                 visible: view.host.previewOperation === "runtime-recovery"
@@ -150,6 +189,7 @@ ColumnLayout {
                 onClicked: view.host.reviewRecoveryChoices()
             }
             ActionButton {
+                id: applyButton
                 theme: view.theme
                 objectName: "applyChanges"
                 text: view.activation && view.activation.ready === false ? "Blocked" : view.host.previewOperation === "prepare-downgrade" ? "Prepare downgrade to 0.5.3"
@@ -157,6 +197,7 @@ ColumnLayout {
                     : view.host.previewOperation === "recover" ? "Apply strict recovery"
                     : view.host.previewOperation === "runtime-profile" ? "Save whole profile"
                     : view.host.previewOperation === "runtime-recovery" ? "Apply runtime recovery"
+                    : view.catalogOnly && view.host.preview.changes.length > 0 ? "Update catalog"
                     : view.changeCount > 0 ? "Apply changes" : "Nothing to apply"
                 primary: true
                 enabled: view.host.canApprovePreview

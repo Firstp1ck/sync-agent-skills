@@ -32,6 +32,25 @@ class CatalogSandbox(Sandbox):
 
 
 class CatalogTests(CatalogSandbox):
+    def test_review_groups_notes_by_original_even_with_aliases_and_identical_names(self):
+        self.register()
+        alias = self.home / "alias"
+        alias.symlink_to(self.source, target_is_directory=True)
+        other = self.skill(self.home / "other/demo", extra="compatibility: Requires Python\ndisable-model-invocation: true\n")
+        preview = catalog.register(self.ctx, [alias, self.source, other]).preview()
+        existing, new = preview["catalogSources"]
+        self.assertEqual(existing, {"name": "demo", "path": str(self.source / "SKILL.md"), "added": False, "notes": []})
+        self.assertEqual((new["name"], new["path"], new["added"]), ("demo", str(other / "SKILL.md"), True))
+        self.assertEqual(len(new["notes"]), 3)
+        self.assertIn("Requires Python", " ".join(new["notes"]))
+        self.assertEqual(preview["compatibilityWarnings"], ["demo: " + note for note in new["notes"]])
+        self.assertTrue(set(preview["warnings"]).isdisjoint(preview["compatibilityWarnings"]))
+        self.assertTrue(any("Compatibility is unverified" in note for note in preview["warnings"]))
+        self.assertEqual([change["path"] for change in preview["changes"]], [str(self.ctx.state / "state.json")])
+        self.assertEqual(len(catalog.load(self.ctx)["sources"]), 1)
+        linking = catalog.register(self.ctx, [self.source], ["cursor"], instances=self.select("cursor"))
+        self.assertNotIn("catalogSources", linking.preview())
+
     def test_concurrent_preview_cannot_erase_committed_source_ownership(self):
         other = self.skill(self.home / "other/second", name="second")
         earlier = catalog.register(self.ctx, [other], ["cursor"], instances=self.select("cursor"))
@@ -249,10 +268,21 @@ class CatalogTests(CatalogSandbox):
             with self.subTest(field=field), self.assertRaises(SkillError): catalog.load(self.ctx)
         storage.replace(self.ctx.state / "state.json", json_node(valid))
 
+    def test_rescan_keeps_previously_registered_trash_copy_in_library(self):
+        old = self.skill(self.home / ".claude/skills/.trash/old/demo")
+        registered = self.register([old])
+        before = snapshot(self.home)
+        inventory = manager.inventory(self.ctx)
+        self.assertEqual(inventory["skills"], [])
+        self.assertEqual([item["source_id"] for item in inventory["library"]], registered)
+        self.assertEqual(snapshot(self.home), before)
+
     def test_registry_discovery_provenance_and_aggregate_bounds(self):
         original = self.skill(self.home / ".omp/agent/skills/demo")
+        self.skill(self.home / ".omp/agent/skills/.staging/old/demo")
         registry = catalog.envs.detect(self.ctx)
         inventory = discover(self.ctx, registry=registry)
+        self.assertEqual([item["path"] for item in inventory.skills], [str(original / "SKILL.md")])
         row = next(item for item in inventory.skills if item["path"] == str(original / "SKILL.md"))
         self.assertIn("omp", row["tools"])
         self.assertTrue(any("environment registry" in item["source"] for item in row["locations"]))

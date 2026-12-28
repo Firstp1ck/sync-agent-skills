@@ -6,18 +6,21 @@ Controls.TextField {
     required property var theme
     selectByMouse: true
     activeFocusOnTab: true
-    opacity: enabled ? 1 : 0.45
-    color: root.theme.foreground
-    placeholderTextColor: Qt.rgba(root.theme.foreground.r, root.theme.foreground.g, root.theme.foreground.b, 0.65)
+    hoverEnabled: true
+    implicitHeight: root.theme.space(root.theme.field)
+    verticalAlignment: TextInput.AlignVCenter
+    color: enabled ? root.theme.foreground : Qt.alpha(root.theme.muted, 0.5)
+    placeholderTextColor: Qt.alpha(root.theme.muted, enabled ? 0.85 : 0.5)
     selectionColor: root.theme.accent
     selectedTextColor: root.theme.background
     font.family: root.theme.font.family
     font.pixelSize: root.theme.font.body
-    padding: root.theme.space(10)
+    padding: 0
+    leftPadding: root.theme.space(root.theme.gap)
+    rightPadding: root.theme.space(root.theme.gap)
     background: Rectangle {
-        color: root.theme.surface
+        color: root.hovered && !root.activeFocus && root.enabled ? root.theme.hoverFillFor(root.theme.foreground, root.theme.accent) : "transparent"
         border.color: root.activeFocus ? root.theme.accent : root.theme.border
-        border.width: root.activeFocus ? 2 : 1
         radius: root.theme.cornerRadius
     }
     Accessible.name: placeholderText

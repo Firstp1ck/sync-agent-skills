@@ -45,6 +45,30 @@ def _metadata(base: Path, options: tuple[str, ...]) -> dict:
     raise SkillError("required local manifest is missing")
 
 
+def declares_skill(directory: Path, entry: Path) -> bool:
+    """A plugin and ordinary skills may live in the same repository."""
+    manifest = directory / ".codex-plugin/plugin.json"
+    if not manifest.is_file() or manifest.is_symlink() or manifest.parent.is_symlink():
+        return False
+    try:
+        plugin = _metadata(directory, (".codex-plugin/plugin.json",))
+        paths = plugin.get("skills", "./skills")
+        if isinstance(paths, str):
+            paths = [paths]
+        if not isinstance(paths, list) or len(paths) > 64:
+            return False
+        for raw in paths:
+            try:
+                root = _local_path(directory, raw, home=Path.home(), contained=True)
+            except (SkillError, OSError, RuntimeError, ValueError):
+                continue
+            if entry.is_relative_to(root):
+                return True
+    except (SkillError, OSError, RuntimeError, ValueError):
+        pass
+    return False
+
+
 def plugin_skill_roots(ctx: Context, warnings: list[str]) -> list[PluginSkills]:
     layers = [(ctx.codex / "config.toml", "user")]
     layers.extend((parent / ".codex/config.toml", "project") for parent in reversed(ctx.ancestors()))

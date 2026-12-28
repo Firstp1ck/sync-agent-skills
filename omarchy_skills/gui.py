@@ -11,9 +11,11 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from . import activation, catalog, environments, maintenance, manager, native_qualification, policy, runtime_policy, runtime_transactions
+from . import activation, catalog, environments, maintenance, manager, native_qualification, policy, runtime_policy, runtime_transactions, setup_guide
 from .common import Context, SkillError, TOOLS, clean
-from .skills import inspect_source, validate
+from .compatibility import PiToolIndex
+from .readiness import review
+from .skills import check_references, check_topics, inspect_source, validate
 from .storage import apply, apply_reconciliation, recover, recovery_plan, recovery_status
 
 MAX_REQUEST = 1024 * 1024
@@ -101,7 +103,7 @@ class Bridge:
         if action == "cancel":
             self.pending = None
             return {"cancelled": True}
-        if action == "apply":
+        if action in ("apply", "catalog-selection"):
             token = text(request.get("token"), "token", limit=128)
             pending, self.pending = self.pending, None
             if pending is None or not secrets.compare_digest(token, pending["token"]):
@@ -109,6 +111,19 @@ class Bridge:
             if self.clock() - pending["created"] > PLAN_TTL:
                 raise SkillError("Preview expired; preview the operation again")
             plan = pending["plan"]
+            if action == "catalog-selection":
+                original = pending.get("original", plan)
+                if not isinstance(original, catalog.CatalogPlan):
+                    raise SkillError("Select sources in a catalog-only preview")
+                indices = request.get("indices")
+                # PySide converts JavaScript array numbers to doubles.
+                if isinstance(indices, list) and len(indices) <= len(original.catalog_ids):
+                    indices = [int(i) if type(i) is float and i.is_integer() else i for i in indices]
+                selected = original.select_catalog(indices)
+                token = secrets.token_urlsafe(32)
+                self.pending = {**pending, "token": token, "plan": selected, "original": original}
+                return {"catalogSelection": {"indices": indices, "changes": selected.preview()["changes"]},
+                        "token": token}
             if pending.get("runtime"):
                 result = runtime_transactions.apply(plan, pending["trusted_bridge"])
             elif pending.get("runtime_recovery"):
@@ -118,6 +133,8 @@ class Bridge:
             else:
                 result = recover(plan.ctx, plan) if pending["recover"] else apply(plan)
             return {"applied": result, "demo": self.demo}
+        if action == "setup-preference":
+            return {"setupPreference": setup_guide.save_auto_open(self.base, request.get("autoOpen"))}
         # A changed context/list/preview always invalidates the old confirmation.
         self.pending = None
         ctx = self.context(request)
@@ -140,6 +157,7 @@ class Bridge:
                         "environmentFingerprint": None, "bindings": [], "deployments": []}
             data["maintenance"] = maintenance.availability(ctx)
             data["runtimeProfiles"] = runtime_policy.availability(ctx, data, demo=self.demo)
+            data["setup"] = {**setup_guide.describe(data, ctx.scope), "autoOpen": setup_guide.auto_open(self.base)}
             return {**data, "home": str(ctx.home), "scope": ctx.scope,
                     "project": str(ctx.project) if ctx.project else "", "demo": self.demo,
                     "targets": {tool: str(ctx.target(tool)) for tool in TOOLS}}
@@ -181,13 +199,29 @@ class Bridge:
                                 "executable": str(evidence.executable), "expiresIn": 300,
                                 "runtimeVerification": "not verified", "settingsChanged": False})
             return {"nativeInspection": results, "demo": self.demo}
+        if action == "compatibility":
+            client = text(request.get("client"), "client", limit=48)
+            if client not in {item.value for item in environments.Client}:
+                raise SkillError("Choose a recognized client")
+            paths = strings(request.get("paths"), "paths", limit=32)
+            index = PiToolIndex(ctx)
+            return {"compatibility": [review(self.path(path), ctx, client, index) for path in paths]}
+        if action == "references":
+            path = self.path(request.get("path"))
+            checks = check_references(path, ctx, manual_policy=request.get("manualPolicy") is True)
+            notes = [check.detail for check in checks]
+            return {"referenceNotes": notes, "referenceTopics": check_topics(checks, notes)}
         if action == "validate":
             path = self.path(request.get("path"))
             info = validate(path)
             if not info["errors"]:
                 try:
-                    source = inspect_source(path)
+                    source = inspect_source(path, review_home=ctx.home, pi_tools=PiToolIndex(ctx))
                     info["warnings"] = source.warnings
+                    info["warningTopics"] = source.warning_topics
+                    info["checkTopics"] = check_topics(source.checks, source.warnings)
+                    info["referencesPending"] = False
+                    info.pop("manualPolicyPending", None)
                 except (SkillError, OSError, ValueError) as exc:
                     info["errors"].append(clean(exc))
             return {"validation": info}
@@ -296,7 +330,9 @@ class Bridge:
 
 def serve(bridge: Bridge, stream=None, output=None):
     stream = stream or sys.stdin.buffer
-    output = output or sys.stdout
+    if output is None:
+        output = sys.stdout
+        output.reconfigure(encoding="utf-8", errors="backslashreplace")
     while not bridge.stopping:
         line = stream.readline(MAX_REQUEST + 1)
         if not line:
@@ -319,7 +355,11 @@ def serve(bridge: Bridge, stream=None, output=None):
                 reply["nativeActivation"] = exc.details
             if isinstance(exc, runtime_policy.ProfileBlocked):
                 reply["runtimeProfile"] = exc.details
-        print(json.dumps(reply, ensure_ascii=True, separators=(",", ":")), file=output, flush=True)
+        # Escaping a non-BMP path takes 12 bytes per character instead of four.
+        # Keep catalog previews in UTF-8 within the existing desktop reply limit.
+        preview = reply.get("result", {}).get("preview")
+        catalog_preview = isinstance(preview, dict) and "catalogSources" in preview
+        print(json.dumps(reply, ensure_ascii=not catalog_preview, separators=(",", ":")), file=output, flush=True)
 
 
 def main():

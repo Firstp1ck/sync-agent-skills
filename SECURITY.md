@@ -18,6 +18,12 @@ Both GUI hosts use a private Python child receiving bounded newline-delimited JS
 
 Scanning and ordinary previews do not execute clients or skill code. Explicit native version inspection runs an independently identified installed binary with `--version`, an isolated temporary home, sanitized environment, bounded output and a timeout. That reduces configuration side effects but does not sandbox the executable or prevent it from using its user permissions. Only inspect clients you trust. Runtime-profile support also depends on a separately qualified local helper; it cannot fall back to arbitrary journal-provided commands or raw settings writes.
 
+A few small files are written without a preview, because they hold app state and no skill or client data. After its first successful scan, the standalone desktop app can create one absent application menu entry and a record of it. It publishes the entry with an operation that fails if the name already exists, so it cannot replace a file or symlink. The entry starts the current installation by absolute path; anyone who can write to that installation can change what the menu starts. The **Open Setup on start** checkbox saves one true or false value; it keeps other values in that file and does not overwrite a file it cannot read as Setup preferences. Sample mode adds no menu entry. Paths are in [TECHNICAL.md](TECHNICAL.md#application-menu-entry).
+
+The desktop window reads the color-scheme preference from the desktop portal over the session bus. It sends no skill data there and accepts only the three defined values.
+
+Setup finds clients by executable name without running them. Its install guidance is text; the app does not run it.
+
 The child retains each exact guarded Plan in memory and returns only a readable preview and random token. Applying requires a separate user action. Tokens expire after five minutes, are single-use, and are invalidated by cancellation, a new preview/context request, or helper exit.
 
 This local pipe/token is not an authentication boundary against other code running as the same user. The app is not a filesystem sandbox.

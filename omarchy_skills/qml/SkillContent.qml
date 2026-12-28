@@ -38,6 +38,7 @@ Item {
         && nativeSources.length * (nativeSelection === "subset" ? targetEnvironments.length : configuredLocal.length) <= (nativeActivation.maxCells || 4096)
     property var instances: []
     property bool catalogOnly: false
+    property bool cancelCatalogOnReply: false
     property string linkOperation: "attach"
     property var preview: null
     property string previewOperation: ""
@@ -56,17 +57,50 @@ Item {
     readonly property var runtimeRecovery: preview && previewOperation === "runtime-recovery" ? (preview.runtimeRecovery || ({})) : ({})
     readonly property bool runtimeConflictsComplete: (runtimeRecovery.requiredDispositions || []).every(function(path) { return root.runtimeDispositions[path] === "preserve-external" })
     property var detailRow: null
+    property bool focusAfterDetails: false
     property var validationResult: null
     property string token: ""
     property string message: "Scans do not write files. Review and approve changes before applying them."
     property bool messageError: false
     readonly property bool busy: backend.busy
-    readonly property color secondaryText: Qt.rgba(root.theme.foreground.r, root.theme.foreground.g, root.theme.foreground.b, 0.75)
+    readonly property color secondaryText: root.theme.muted
+    property var menuEntry: null
+    property bool menuNoticeDismissed: false
+    // Distinguishes an empty scan from one that never succeeded.
+    property bool loaded: false
+    property bool loadFailed: false
+    property bool scanning: false
+    // Keeps the previous inventory on screen without presenting it as current.
+    property bool rescanFailed: false
+    property bool setupOffered: false
+    readonly property var setupGuide: inventoryData.setup || ({})
+    // Legacy copies stay reviewable, but no link or native action accepts them.
+    readonly property var linkableLibrary: (inventoryData.library || []).filter(function(row) { return row.mode !== "copy" })
+    readonly property var setupSteps: {
+        let library = linkableLibrary
+        let clients = environments.filter(function(item) { return item.availability === "local" })
+        let local = clients.map(function(item) { return item.spec.instance_id })
+        // A backend without Setup details reports only verified managed links.
+        let linked = setupGuide.clients ? setupGuide.clients.some(function(client) { return !!client.links && client.links.usable > 0 })
+            : library.some(function(row) { return (row.linked_targets || []).some(function(id) { return local.indexOf(id) >= 0 }) })
+        return [
+            {id: "scope", done: loaded && !rescanFailed},
+            {id: "catalog", done: canWrite},
+            {id: "clients", done: clients.length > 0},
+            {id: "skill", done: canWrite && library.length > 0},
+            {id: "link", done: canWrite && linked && !rescanFailed}
+        ]
+    }
+    readonly property int brokenLinks: (setupGuide.clients || []).reduce(function(count, client) { return count + (client.links ? client.links.broken : 0) }, 0)
+    readonly property int setupDone: setupSteps.filter(function(step) { return step.done }).length
     readonly property var rows: tab === 1 ? (inventoryData.library || []) : (inventoryData.skills || [])
     readonly property var filtered: rows.filter(function(row) {
-        let labels = (row.tools || row.owned_targets || []).join(" ")
+        if (!query) return true
+        const ids = row.tools || row.owned_targets || []
+        const labels = ids.concat(ids.map(root.harnessName)).join(" ")
         let origins = (row.locations || []).map(function(location) { return location.source }).join(" ")
-        return [row.name, row.description || "", labels, origins, row.path || row.source || ""].join(" ").toLowerCase().indexOf(query.toLowerCase()) >= 0
+        const topics = (row.warningTopics || []).concat(row.checkTopics || []).map(item => item.label + " " + (item.summary || item.value || ""))
+        return [row.name, row.description || "", labels, origins, row.path || row.source || ""].concat(topics, row.warnings || []).join(" ").toLowerCase().indexOf(query.toLowerCase()) >= 0
     })
     readonly property var selectedRows: rows.filter(function(row) { return root.selected[root.key(row)] === true })
     readonly property bool hasLegacySelection: selectedRows.some(function(row) { return row.mode === "copy" })
@@ -75,6 +109,7 @@ Item {
     readonly property var downgrade: maintenance.downgrade || ({ available: false, reason: "Downgrade is unavailable from this backend." })
     readonly property bool maintenancePreview: ["recover", "reconcile", "prepare-downgrade"].indexOf(previewOperation) >= 0
     readonly property bool canApprovePreview: !!preview && !busy && token !== "" && preview.ready !== false
+        && previewPane.selectionReady
         && (!maintenancePreview || preview.ready === true)
         && !maintenanceChoicesChanged && !runtimeChoicesChanged
         && (!runtimePreview || (preview.ready === true && preview.externalChange === true && preview.requiresApproval === true
@@ -93,7 +128,8 @@ Item {
         return Number(b.configured) - Number(a.configured) || a.spec.instance_id.localeCompare(b.spec.instance_id)
     }) : []
     readonly property var configuredLocal: inventoryData.configuredLocal || []
-    readonly property string writeBlockReason: recovery.writes_blocked
+    readonly property string writeBlockReason: !loaded ? "Your skills have not been loaded yet. Press Recheck to scan again."
+        : recovery.writes_blocked
         ? (recovery.write_block_reason || "An interrupted operation needs attention. Open Recovery to inspect its exact paths.")
         : inventoryData.initializationRequired ? "Initialize the catalog before registering or linking skills. Scanning remains read-only."
         : inventoryData.migrationRequired ? "Review migration before changing links. Existing skills remain available for inspection."
@@ -106,6 +142,11 @@ Item {
     function environmentName(id) {
         let entry = environments.find(function(item) { return item.spec.instance_id === id })
         return entry ? entry.spec.client + " · " + entry.spec.instance_id : id
+    }
+    function harnessName(id) {
+        const client = (root.setupGuide.clients || []).find(item => item.id === id)
+        if (client && client.label) return client.label + (id === client.client ? "" : " · " + id)
+        return ({ pi: "Pi", opencode: "OpenCode", claude: "Claude Code", cursor: "Cursor", codex: "Codex CLI" })[id] || root.environmentName(id)
     }
     function capability(entry, operation) {
         return (entry.capabilities || []).find(function(item) { return item.operation === operation }) || ({ status: "unknown", reason: "No capability observation available" })
@@ -120,9 +161,14 @@ Item {
         }).join("\n")
     }
     function provenanceText(row) {
-        return (row.provenance || row.locations || []).map(function(origin) {
+        const paths = (row.provenance || row.locations || []).map(function(origin) {
             return typeof origin === "string" ? origin : origin.path || origin.source || "Unspecified origin"
-        }).join("\n") || "No additional provenance recorded."
+        }).filter(path => path !== (row.path || row.source))
+        return Array.from(new Set(paths)).map(path => root.displayPath(path)).join("\n")
+    }
+    function assignmentIssueText(row) {
+        let issues = row.assignment_issues || ({})
+        return Object.keys(issues).map(function(id) { return "Needs attention for " + root.environmentName(id) + ":\n" + issues[id] }).join("\n\n")
     }
     function bindingText(row) {
         return (row.bindings || []).map(function(binding) {
@@ -168,8 +214,9 @@ Item {
         let flick = nativeScroll.contentItem as Flickable
         if (!flick) return
         let y = item.mapToItem(flick.contentItem, 0, 0).y
-        if (y < flick.contentY) flick.contentY = y
-        else if (y + item.height > flick.contentY + flick.height) flick.contentY = Math.min(flick.contentHeight - flick.height, y + item.height - flick.height)
+        let room = root.theme.space(root.theme.inset)
+        if (y - room < flick.contentY) flick.contentY = Math.max(0, y - room)
+        else if (y + item.height + room > flick.contentY + flick.height) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y + item.height + room - flick.height))
     }
     function beginNative(rows, focusItem) {
         if (busy || preview || !canWrite || !nativeReady) return
@@ -265,8 +312,9 @@ Item {
         requestPreview({operation: "runtime-recovery", environmentIds: runtimeEnvironmentIds.slice(), fieldDisposition: runtimeFieldDisposition,
             dispositions: Object.assign({}, runtimeDispositions)}, focusItem)
     }
-    function setupCatalog() {
-        requestPreview({ operation: inventoryData.initializationRequired ? "initialize" : "migrate" })
+    function setupCatalog() { previewCatalog(null) }
+    function previewCatalog(focusItem) {
+        requestPreview({ operation: inventoryData.initializationRequired ? "initialize" : "migrate" }, focusItem)
     }
     function displayPath(value) {
         let path = String(value || "")
@@ -282,14 +330,31 @@ Item {
             demo = nextDemo
             project = ""
             sourceRoot = ""
+            loaded = false
+            rescanFailed = false
+            setupOffered = false
             inventoryData = ({ skills: [], library: [], policy_operations: [], warnings: [] })
         }
         opened = true
         closing = false
         refresh()
-        Qt.callLater(function() { searchField.forceActiveFocus() })
+        Qt.callLater(function() { if (searchField.visible) searchField.forceActiveFocus() })
+    }
+    function offerSetup() {
+        // Only the first inventory may open Setup, so a rescan never pulls the user back.
+        if (setupOffered) return
+        setupOffered = true
+        if (demo || project || !inventoryData.initializationRequired || recovery.writes_blocked || setupGuide.autoOpen === false
+                || tab !== 0 || dialog !== "" || preview || query !== "" || selectedRows.length > 0) return
+        navigate(6)
+        Qt.callLater(function() { setupView.focusNext() })
+    }
+    function setSetupAutoOpen(value) {
+        if (busy) return
+        request({ action: "setup-preference", autoOpen: value })
     }
     function close() {
+        cancelCatalogOnReply = false
         preview = null
         token = ""
         dialog = ""
@@ -303,6 +368,11 @@ Item {
         closeRequested()
     }
     function dismiss() {
+        if (dialog === "details") { cancelDialog(); return }
+        if (busy && previewPane.catalogOnly && !previewPane.selectionReady) {
+            cancelCatalogOnReply = true
+            return
+        }
         if (busy) { close(); return }
         if (preview || dialog) cancelDialog()
         else close()
@@ -365,6 +435,7 @@ Item {
         preserveNotice = keepMessage === true
         let scan = { action: "list", project: nextProject, sources: nextSource ? [nextSource] : [] }
         if (instances.length) scan.instances = instances
+        scanning = true
         request(scan)
     }
     function refresh(keepMessage) { loadWorkspace(project, sourceRoot, keepMessage) }
@@ -377,6 +448,25 @@ Item {
         dialog = ""
         if (token) backend.send({ action: "cancel" })
         token = ""
+        if (index === 7) compatibilityView.start()
+    }
+    // Moves the keyboard focus along when the control that was used disappears.
+    function visit(index) {
+        if (busy || preview) return
+        navigate(index)
+        Qt.callLater(focusView)
+    }
+    function focusView() {
+        if (busy || preview || dialog) return
+        if (tab < 2) searchField.forceActiveFocus()
+        else if (tab === 2) createName.forceActiveFocus()
+        else if (tab === 3) validatePath.forceActiveFocus()
+        else if (tab === 6) setupView.focusNext()
+        else if (tab === 7) compatibilityView.focusClient()
+        else {
+            let next = (tab === 4 ? toolsView : workspaceView).nextItemInFocusChain(true)
+            if (next) next.forceActiveFocus()
+        }
     }
     function pick(row, checked) {
         if (busy) return
@@ -397,7 +487,11 @@ Item {
     function showDetails(row) {
         if (busy || preview) return
         detailRow = row
+        if (detailScroll.contentItem instanceof Flickable) (detailScroll.contentItem as Flickable).contentY = 0
         dialog = "details"
+        detailBack.forceActiveFocus()
+        if (row.referencesPending) request({action: "references", path: row.path || row.source,
+                                           manualPolicy: !!row.manualPolicyPending})
     }
     function beginShare(importing, operation) {
         if (busy || (!importing && selectedRows.length === 0)) return
@@ -405,7 +499,12 @@ Item {
         catalogOnly = false
         linkOperation = operation || "attach"
         targetEnvironments = []
+        previewReturnFocus = null
         dialog = importing ? "import" : "share"
+    }
+    function openShare(importing, operation, focusItem) {
+        beginShare(importing, operation)
+        if (dialog === "import" || dialog === "share") previewReturnFocus = focusItem
     }
     function toggleEnvironment(id) {
         let next = targetEnvironments.slice()
@@ -426,7 +525,7 @@ Item {
         if (dialog === "import" || tab === 0) {
             let operation = { operation: "register", paths: dialog === "import" ? [importPath.trim()] : selectedRows.map(function(row) { return row.path }) }
             if (!catalogOnly) operation.environmentIds = targetEnvironments.slice()
-            requestPreview(operation)
+            requestPreview(operation, previewReturnFocus)
         } else {
             libraryAction(linkOperation, true)
         }
@@ -440,7 +539,7 @@ Item {
             if (targetEnvironments.length === 0) return
             request.environmentIds = targetEnvironments.slice()
         }
-        requestPreview(request)
+        requestPreview(request, targeted ? previewReturnFocus : null)
     }
     function legacyRemove() {
         requestPreview({ operation: "legacy-remove", names: selectedRows.map(function(row) { return row.name }) })
@@ -466,7 +565,8 @@ Item {
         request({ action: "apply", token: approval })
     }
     function cancelDialog() {
-        if (busy) return
+        if (busy && dialog !== "details") return
+        if (busy) focusAfterDetails = true
         if (dialog === "native") previewReturnFocus = nativeReturnFocus
         if (dialog === "runtime-profile" || dialog === "runtime-recovery") previewReturnFocus = runtimeReturnFocus
         let hadPreview = !!preview || token !== ""
@@ -487,7 +587,7 @@ Item {
             if (root.dialog === "runtime-profile" || root.dialog === "runtime-recovery") { runtimeEditor.focusPreview(); return }
             if (root.dialog) return
             if (root.previewReturnFocus && root.previewReturnFocus.visible && root.previewReturnFocus.enabled) root.previewReturnFocus.forceActiveFocus()
-            else if (root.tab < 2) searchField.forceActiveFocus()
+            else root.focusView()
         })
     }
     function sampleView(view) {
@@ -507,6 +607,7 @@ Item {
         else if (view === "validate") navigate(3)
         else if (view === "controls") navigate(4)
         else if (view === "workspace") navigate(5)
+        else if (view === "setup") navigate(6)
         else if (view === "import") beginShare(true)
         else if (view === "details" && rows.length) showDetails(rows[0])
         else navigate(0)
@@ -529,15 +630,41 @@ Item {
             }
             if (result.skills) {
                 root.inventoryData = result
+                root.loaded = true
+                root.loadFailed = false
+                root.scanning = false
+                root.rescanFailed = false
                 root.project = result.project || ""
                 root.sourceRoot = root.requestedSource
                 if (!root.preserveNotice) root.message = "Scan complete. This scan did not change any files."
                 root.preserveNotice = false
+                root.offerSetup()
+                if (root.tab === 6 && !root.busy) Qt.callLater(setupView.scanned)
+                if (root.tab === 7) compatibilityView.start()
+            } else if (result.compatibility) {
+                compatibilityView.receive(result.compatibility)
+            } else if (result.setupPreference) {
+                root.inventoryData = Object.assign({}, root.inventoryData, {setup: Object.assign({}, root.setupGuide, {autoOpen: result.setupPreference.autoOpen})})
+                root.message = result.setupPreference.autoOpen ? "Setup will open on start until you have a catalog." : "Setup will not open on its own. You can open it from the sidebar at any time."
+                Qt.callLater(setupView.scanned)
             } else if (result.nativeInspection) {
                 root.nativeInspection = result.nativeInspection
                 root.message = "Version inspection complete. Settings unchanged; runtime: not verified. Request a new preview to qualify native configuration."
             } else if (result.runtimeProfile) {
                 runtimeEditor.receiveInspection(result.runtimeProfile)
+            } else if (result.catalogSelection) {
+                if (!previewPane.catalogOnly) {
+                    // A timeout can dismiss the review while the worker is still running.
+                    root.backend.send({action: "cancel"})
+                    return
+                }
+                if (root.cancelCatalogOnReply) {
+                    root.cancelCatalogOnReply = false
+                    root.cancelDialog()
+                    return
+                }
+                previewPane.selectedCatalog(result.catalogSelection)
+                root.token = typeof result.token === "string" ? result.token : ""
             } else if (result.preview) {
                 root.preview = result.preview
                 root.token = typeof result.token === "string" ? result.token : ""
@@ -550,6 +677,7 @@ Item {
                 root.downgradeConfirmed = false
                 root.runtimeChoicesChanged = false
                 root.message = "Review the exact paths and warnings before applying."
+                previewPane.startCatalog()
             } else if (result.applied) {
                 root.preview = null
                 root.token = ""
@@ -564,15 +692,29 @@ Item {
                 root.refresh(true)
             } else if (result.cancelled) {
                 root.restoreDialogFocus()
+            } else if (result.referenceNotes) {
+                if (root.dialog === "details") {
+                    const warnings = root.detailRow.warnings || []
+                    const topics = (result.referenceTopics || []).map(item => Object.assign({}, item, {index: item.index + warnings.length}))
+                    root.detailRow = Object.assign({}, root.detailRow, {referencesPending: false,
+                        warnings: warnings.concat(result.referenceNotes),
+                        checkTopics: (root.detailRow.checkTopics || []).concat(topics)})
+                }
             } else if (result.validation) {
                 root.validationResult = result.validation
                 root.messageError = result.validation.errors.length > 0
-                root.message = root.messageError ? "Local checks found problems; see the details above." : "Local checks passed. Runtime compatibility has not been tested."
+                root.message = root.messageError ? "Review the validation errors above." : "Checked local files without running the skill."
             }
         }
         function onFailed(error) {
+            root.cancelCatalogOnReply = false
+            if (root.tab === 7) compatibilityView.fail()
             root.messageError = true
             root.message = error
+            if (!root.loaded) root.loadFailed = true
+            else if (root.scanning) root.rescanFailed = true
+            root.scanning = false
+            if (root.tab === 6 && root.dialog === "") Qt.callLater(setupView.scanned)
             root.preview = null
             root.token = ""
             let details = root.backend.failureDetails ? root.backend.failureDetails.nativeActivation : null
@@ -585,6 +727,10 @@ Item {
             if (root.closing && !root.busy) { root.closing = false; root.opened = false; root.closeRequested() }
         }
         function onBusyChanged() {
+            if (root.focusAfterDetails && !root.busy) {
+                root.focusAfterDetails = false
+                if (!root.closing) root.restoreDialogFocus()
+            }
             if (root.closing && !root.busy) Qt.callLater(function() { if (root.closing && !root.busy) root.close() })
         }
     }
@@ -595,19 +741,31 @@ Item {
         Keys.onEscapePressed: root.dismiss()
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: root.theme.space(22)
-                spacing: root.theme.space(14)
+                anchors.margins: root.theme.space(root.theme.inset)
+                spacing: root.theme.space(root.theme.gap)
                 visible: root.dialog === "" && !root.preview
                 RowLayout {
                     Layout.fillWidth: true
-                    ColumnLayout {
-                        Label { theme: root.theme; text: "SyncAgentSkills"; font.pixelSize: root.theme.space(25); font.bold: true }
-                        Label { theme: root.theme; text: root.hostLabel + (root.demo ? "  /  SAMPLE DATA" : ""); color: root.theme.accent; font.pixelSize: root.theme.font.caption }
+                    spacing: root.theme.space(root.theme.unit)
+                    Image {
+                        source: Qt.resolvedUrl("sync-agent-skills.svg")
+                        sourceSize: Qt.size(root.theme.space(26), root.theme.space(26))
+                        Layout.preferredWidth: root.theme.space(26)
+                        Layout.preferredHeight: root.theme.space(26)
+                        Accessible.ignored: true
                     }
-                    Item { Layout.fillWidth: true }
-                    ActionButton { theme: root.theme; text: "Link from path…"; enabled: !root.busy && root.canWrite; onClicked: root.beginShare(true) }
-                    ActionButton { theme: root.theme; text: "+ New skill"; enabled: !root.busy; primary: root.tab === 2; onClicked: root.navigate(2) }
-                    ActionButton { theme: root.theme; text: "Close"; onClicked: root.close() }
+                    Label { theme: root.theme; text: "SyncAgentSkills"; color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
+                    Label { theme: root.theme; Layout.fillWidth: true; Layout.leftMargin: root.theme.space(root.theme.unit); text: root.hostLabel + (root.demo ? "  /  SAMPLE DATA" : ""); color: root.demo ? root.theme.warning : root.theme.muted; font.pixelSize: root.theme.font.caption; elide: Text.ElideRight; wrapMode: Text.NoWrap }
+                    ActionButton { theme: root.theme; objectName: "linkFromPath"; text: "Link from path…"; enabled: !root.busy && root.canWrite; onClicked: root.openShare(true, "attach", this) }
+                    ActionButton { theme: root.theme; objectName: "newSkill"; text: "New skill"; enabled: !root.busy; primary: root.tab === 2; onClicked: root.visit(2) }
+                    ActionButton { theme: root.theme; objectName: "closeWindow"; symbol: true; text: root.theme.closeMark; hint: "Close"; Accessible.name: "Close"; onClicked: root.close() }
+                }
+                Rule { theme: root.theme; Layout.fillWidth: true }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: !!root.menuEntry && root.menuEntry.status === "failed" && !root.menuNoticeDismissed && root.tab !== 6
+                    Label { theme: root.theme; objectName: "menuNotice"; Layout.fillWidth: true; text: root.menuEntry ? root.menuEntry.message : ""; color: root.theme.warning; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 3; elide: Text.ElideRight }
+                    ActionButton { theme: root.theme; objectName: "dismissMenuNotice"; text: "Dismiss"; onClicked: { root.menuNoticeDismissed = true; Qt.callLater(root.focusView) } }
                 }
                 StartupBanner { Layout.fillWidth: true; host: root }
                 Field { theme: root.theme;
@@ -617,7 +775,7 @@ Item {
                     Layout.fillWidth: true
                     visible: root.tab < 2
                     enabled: !root.busy
-                    placeholderText: "Search by name, description, tool or path…"
+                    placeholderText: "Search skills, clients, paths or notes…"
                     onTextEdited: { root.query = text; root.selected = ({}) }
                 }
                 RowLayout {
@@ -625,26 +783,31 @@ Item {
                     Layout.fillHeight: true
                     spacing: root.theme.space(16)
                     ColumnLayout {
-                        Layout.preferredWidth: Math.min(root.theme.space(205), root.width * 0.26)
-                        Layout.maximumWidth: Math.min(root.theme.space(205), root.width * 0.26)
+                        Layout.preferredWidth: Math.min(root.theme.space(200), root.width * 0.26)
+                        Layout.maximumWidth: Math.min(root.theme.space(200), root.width * 0.26)
                         Layout.fillHeight: true
-                        spacing: root.theme.space(6)
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "All skills  ·  " + (root.inventoryData.skills || []).length; primary: root.tab === 0; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(0) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Library  ·  " + (root.inventoryData.library || []).length; primary: root.tab === 1; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(1) }
-                        Item { Layout.preferredHeight: root.theme.space(14) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Scope & sources"; primary: root.tab === 5; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(5) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Validate"; primary: root.tab === 3; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(3) }
-                        ActionButton { theme: root.theme; Layout.fillWidth: true; text: "Recovery & legacy"; primary: root.tab === 4; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(4) }
+                        spacing: root.theme.space(2)
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "All skills  ·  " + (root.inventoryData.skills || []).length; primary: root.tab === 0; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(0) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Library  ·  " + (root.inventoryData.library || []).length; primary: root.tab === 1; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(1) }
+                        ActionButton { theme: root.theme; objectName: "openCompatibility"; flat: true; Layout.fillWidth: true; text: "Compatibility"; primary: root.tab === 7; leftAlign: true; enabled: root.loaded && !root.busy; onClicked: root.navigate(7) }
+                        Item { Layout.preferredHeight: root.theme.space(root.theme.gap) }
+                        ActionButton { theme: root.theme; objectName: "openSetup"; flat: true; Layout.fillWidth: true; text: "Setup" + (root.loaded ? "  ·  " + root.setupDone + "/" + root.setupSteps.length : ""); primary: root.tab === 6; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(6) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Scope & sources"; primary: root.tab === 5; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(5) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Validate"; primary: root.tab === 3; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(3) }
+                        ActionButton { theme: root.theme; flat: true; Layout.fillWidth: true; text: "Recovery & legacy"; primary: root.tab === 4; leftAlign: true; enabled: !root.busy; onClicked: root.navigate(4) }
                         Item { Layout.fillHeight: true }
                         Label { theme: root.theme; Layout.fillWidth: true; text: root.project ? "PROJECT SCOPE" : "USER-WIDE"; color: root.theme.accent; font.pixelSize: root.theme.font.caption; font.bold: true }
-                        Label { theme: root.theme; Layout.fillWidth: true; text: root.project ? root.displayPath(root.project) : "Applies across projects"; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 3; elide: Text.ElideMiddle }
+                        Label { theme: root.theme; Layout.fillWidth: true; text: root.project ? root.displayPath(root.project) : "All projects"; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 3; elide: Text.ElideMiddle }
                     }
+                    Rectangle { Layout.fillHeight: true; implicitWidth: 1; color: root.theme.border }
                     Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         Browser { id: browser; anchors.fill: parent; host: root; visible: root.tab < 2 }
-                        Workspace { anchors.fill: parent; host: root; visible: root.tab === 5 }
-                        Tools { anchors.fill: parent; host: root; visible: root.tab === 4 }
+                        CompatibilityView { id: compatibilityView; anchors.fill: parent; host: root; visible: root.tab === 7 }
+                        Workspace { id: workspaceView; anchors.fill: parent; host: root; visible: root.tab === 5 }
+                        SetupView { id: setupView; objectName: "setupView"; anchors.fill: parent; host: root; visible: root.tab === 6 }
+                        Tools { id: toolsView; anchors.fill: parent; host: root; visible: root.tab === 4 }
                         Controls.ScrollView {
                             anchors.fill: parent
                             visible: root.tab === 2
@@ -656,7 +819,7 @@ Item {
                                 Label { theme: root.theme; text: "New skill"; color: root.theme.accent; font.bold: true }
                                 Label { theme: root.theme; Layout.fillWidth: true; text: "Create a new original template at the path below. This does not link it to any tools. Edit its instructions before linking."; color: root.secondaryText }
                                 Label { theme: root.theme; text: "Skill name" }
-                                Field { theme: root.theme; id: createName; Accessible.name: "Skill name"; Layout.fillWidth: true; placeholderText: "release-review"; enabled: !root.busy }
+                                Field { theme: root.theme; id: createName; objectName: "createName"; Accessible.name: "Skill name"; Layout.fillWidth: true; placeholderText: "release-review"; enabled: !root.busy }
                                 Label { theme: root.theme; Layout.fillWidth: true; text: "Use lowercase letters, numbers and single hyphens, up to 64 characters. Start and end with a letter or number."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
                                 Label { theme: root.theme; text: "New directory path" }
                                 Field { theme: root.theme; id: createPath; Accessible.name: "New directory path"; Layout.fillWidth: true; placeholderText: "~/skills/release-review"; enabled: !root.busy }
@@ -667,7 +830,7 @@ Item {
                                     text: "Preview creation"
                                     primary: true
                                     enabled: !root.busy && root.canWrite && createName.text.trim() !== "" && createPath.text.trim() !== "" && createDescription.text.trim() !== ""
-                                    onClicked: root.requestPreview({ operation: "create", name: createName.text.trim(), path: createPath.text.trim(), description: createDescription.text })
+                                    onClicked: root.requestPreview({ operation: "create", name: createName.text.trim(), path: createPath.text.trim(), description: createDescription.text }, this)
                                 }
                             }
                         }
@@ -685,12 +848,13 @@ Item {
                                 Field { theme: root.theme; id: validatePath; Accessible.name: "Skill folder or Markdown file path"; Layout.fillWidth: true; placeholderText: "Local skill folder or SKILL.md path"; enabled: !root.busy; onTextEdited: root.validationResult = null }
                                 ActionButton { theme: root.theme; text: "Validate"; primary: true; enabled: !root.busy && validatePath.text.trim() !== ""; onClicked: root.request({ action: "validate", path: validatePath.text.trim() }) }
                                 Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? root.validationResult.name : ""; font.bold: true }
-                                Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? (root.validationResult.errors.length ? root.validationResult.errors.join("\n\n") : "Local checks passed. Runtime compatibility has not been tested.") : ""; color: root.validationResult && root.validationResult.errors.length ? root.theme.urgent : root.theme.accent }
-                                Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? root.validationResult.warnings.join("\n\n") : ""; color: root.secondaryText }
+                                Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? (root.validationResult.errors.length ? root.validationResult.errors.join("\n\n") : "Valid skill format") : ""; color: root.validationResult && root.validationResult.errors.length ? root.theme.urgent : root.theme.accent }
+                                SkillNotes { theme: root.theme; Layout.fillWidth: true; source: root.validationResult }
                             }
                         }
                     }
                 }
+                Rule { theme: root.theme; Layout.fillWidth: true }
                 Label { theme: root.theme;
                     Layout.fillWidth: true
                     visible: root.tab === 1 && root.selectedRows.length > 0
@@ -701,7 +865,7 @@ Item {
                     font.pixelSize: root.theme.font.bodySmall
                 }
                 Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.nativeReady; text: "Native activation requires a backend with the native activation protocol. Saved links do not establish native intent or runtime loading."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
-                Label { theme: root.theme; Layout.fillWidth: true; visible: root.messageError; text: root.message; color: root.theme.urgent; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 4; elide: Text.ElideRight }
+                Label { theme: root.theme; Layout.fillWidth: true; visible: root.messageError && !(root.loadFailed && root.tab !== 6); text: root.message; color: root.theme.urgent; font.pixelSize: root.theme.font.bodySmall; maximumLineCount: 4; elide: Text.ElideRight }
                 ColumnLayout {
                     Layout.fillWidth: true
                     Label { theme: root.theme;
@@ -714,26 +878,27 @@ Item {
                     }
                     Flow {
                         Layout.fillWidth: true
+                        visible: root.tab !== 6
                         spacing: root.theme.space(6)
                     ActionButton { theme: root.theme; text: "Details…"; visible: root.tab < 2 && root.selectedRows.length === 1; enabled: !root.busy; onClicked: root.showDetails(root.selectedRows[0]) }
                     ActionButton { id: nativeOpener; theme: root.theme; objectName: "nativeActivation"; text: "Native activation…"; visible: root.tab === 1 && root.selectedRows.length > 0; enabled: !root.busy && root.canWrite && root.nativeReady && !root.hasLegacySelection; onClicked: root.beginNative(null, nativeOpener) }
                     ActionButton { theme: root.theme; text: "Recheck links…"; visible: root.tab === 1 && root.selectedRows.length > 0; enabled: !root.busy && root.canWrite && !root.hasLegacySelection; onClicked: root.libraryAction("recheck") }
-                    ActionButton { theme: root.theme; text: "Unlink…"; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.hasLegacySelection; enabled: !root.busy && root.canWrite; onClicked: root.beginShare(false, "detach") }
+                    ActionButton { theme: root.theme; text: "Unlink…"; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.hasLegacySelection; enabled: !root.busy && root.canWrite; onClicked: root.openShare(false, "detach", this) }
                     ActionButton { theme: root.theme; text: "Forget…"; danger: true; visible: root.tab === 1 && root.selectedRows.length > 0 && !root.hasLegacySelection; enabled: !root.busy && root.canWrite; onClicked: root.libraryAction("forget") }
                     ActionButton { theme: root.theme; objectName: "cleanupLegacy"; text: "Legacy cleanup…"; danger: true; visible: root.tab === 1 && root.selectedRows.length > 0 && (root.hasLegacySelection || root.inventoryData.schemaVersion === 1); enabled: !root.busy && (root.canWrite || root.canLegacyWrite); onClicked: root.canLegacyWrite ? root.legacyRemove() : root.libraryAction("legacy-cleanup") }
                     ActionButton { theme: root.theme; text: "Add to catalog…"; visible: root.tab === 0; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0; onClicked: root.registerSelected() }
-                    ActionButton { theme: root.theme; text: "Rescan"; enabled: !root.busy; onClicked: root.refresh() }
-                    ActionButton { theme: root.theme; text: root.tab === 1 ? "Link to environments…" : "Link selected…"; visible: root.tab < 2; primary: true; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0 && !root.hasLegacySelection; onClicked: root.beginShare(false) }
+                    ActionButton { theme: root.theme; text: "Rescan"; visible: root.tab !== 6; enabled: !root.busy; onClicked: root.refresh() }
+                    ActionButton { theme: root.theme; text: root.tab === 1 ? "Link to environments…" : "Link selected…"; visible: root.tab < 2; primary: true; enabled: !root.busy && root.canWrite && root.selectedRows.length > 0 && !root.hasLegacySelection; onClicked: root.openShare(false, "attach", this) }
                     }
                 }
             }
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: root.theme.space(24)
-                spacing: root.theme.space(12)
+                anchors.margins: root.theme.space(root.theme.inset)
+                spacing: root.theme.space(root.theme.gap)
                 visible: !!root.preview || root.dialog !== ""
-                Preview { Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !!root.preview }
+                Preview { id: previewPane; Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !!root.preview }
                 RuntimeProfileDialog { id: runtimeEditor; objectName: "runtimeEditor"; Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !root.preview && (root.dialog === "runtime-profile" || root.dialog === "runtime-recovery") }
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -741,7 +906,7 @@ Item {
                     visible: !root.preview && root.dialog === "native"
                     RowLayout {
                         Layout.fillWidth: true
-                        Label { theme: root.theme; Layout.fillWidth: true; text: "Native activation · " + root.nativeSources.length + (root.nativeSources.length === 1 ? " source" : " sources"); font.pixelSize: root.theme.space(24); font.bold: true }
+                        Label { theme: root.theme; Layout.fillWidth: true; text: "Native activation · " + root.nativeSources.length + (root.nativeSources.length === 1 ? " source" : " sources"); color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
                         ActionButton { theme: root.theme; text: "Cancel"; enabled: !root.busy; onClicked: root.cancelDialog() }
                     }
                     Controls.ScrollView {
@@ -799,10 +964,11 @@ Item {
                     visible: !root.preview && root.dialog === "details"
                     spacing: root.theme.space(14)
                     RowLayout {
-                        Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.detailRow.name : "Skill details"; font.pixelSize: root.theme.space(24); font.bold: true }
-                        ActionButton { theme: root.theme; text: "Back"; onClicked: root.cancelDialog() }
+                        Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.detailRow.name : "Skill details"; color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
+                        ActionButton { id: detailBack; theme: root.theme; text: "Back"; onClicked: root.cancelDialog() }
                     }
                     Controls.ScrollView {
+                        id: detailScroll
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         contentWidth: availableWidth
@@ -810,20 +976,42 @@ Item {
                         ColumnLayout {
                             width: parent.width
                             spacing: root.theme.space(14)
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? (root.detailRow.description || root.detailRow.integrity || "") : "" }
-                            Label { theme: root.theme; text: "Source"; font.bold: true }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.displayPath(root.detailRow.path || root.detailRow.source) : ""; color: root.theme.accent }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? (root.detailRow.tools ? "Found for: " + (root.detailRow.tools.join(", ") || "no tool locations") : (root.detailRow.mode === "copy" ? "Legacy copies for: " : "Recorded target bindings for: ") + ((root.detailRow.owned_targets || []).join(", ") || "none")) : ""; color: root.secondaryText }
+                            Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab !== 7; text: root.detailRow ? (root.detailRow.description || root.detailRow.integrity || "") : "" }
+                            Label { theme: root.theme; visible: root.tab !== 7; text: "Source"; font.bold: true }
+                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.displayPath(root.detailRow.path || root.detailRow.source) : ""; color: root.tab === 7 ? root.secondaryText : root.theme.accent; wrapMode: Text.Wrap }
+                            Label {
+                                theme: root.theme
+                                visible: root.tab !== 7
+                                Layout.fillWidth: true
+                                text: {
+                                    const row = root.detailRow
+                                    if (!row) return ""
+                                    if (row.tools) return row.tools.length ? "Found for: " + row.tools.map(root.harnessName).join(", ") : "No client detected for this location."
+                                    return (row.mode === "copy" ? "Legacy copies for: " : "Recorded target bindings for: ")
+                                        + ((row.owned_targets || []).map(root.harnessName).join(", ") || "none")
+                                }
+                                color: root.secondaryText
+                            }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.errors ? root.detailRow.errors.join("\n\n") : ""; color: root.theme.urgent }
-                            Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.warnings ? root.detailRow.warnings.join("\n\n") : ""; color: root.secondaryText }
+                            Findings { theme: root.theme; Layout.fillWidth: true; report: root.detailRow }
+                            SkillNotes { theme: root.theme; Layout.fillWidth: true; source: root.detailRow && !root.detailRow.findings ? root.detailRow : null }
+                            Label { theme: root.theme; Layout.fillWidth: true; visible: root.busy && !!root.detailRow && !!root.detailRow.referencesPending; text: "Checking references…"; color: root.secondaryText }
+                            Label { theme: root.theme; objectName: "detailIssues"; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow ? root.assignmentIssueText(root.detailRow) : ""; color: root.theme.urgent }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1 && root.inventoryData.schemaVersion === 2; text: root.detailRow ? "Source ID: " + (root.detailRow.source_id || root.detailRow.id || "unknown") : ""; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? "Environment bindings:\n" + root.bindingText(root.detailRow) : ""; color: root.secondaryText }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? "Provenance:\n" + root.provenanceText(root.detailRow) : ""; color: root.secondaryText }
+                            Label {
+                                theme: root.theme; Layout.fillWidth: true
+                                readonly property string paths: root.detailRow ? root.provenanceText(root.detailRow) : ""
+                                visible: paths !== ""
+                                text: "Other locations\n" + paths
+                                color: root.secondaryText
+                                wrapMode: Text.Wrap
+                            }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? "Observed exposure: " + (root.detailRow.exposure || "not verified") + " · Source kind: " + (root.detailRow.source_kind || root.detailRow.mode || "unknown") : ""; color: root.secondaryText }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: "Exposure: environments sharing a physical skill root can discover the same link. Removing one binding retains the link while another binding needs it. Runtime: not verified."; color: root.secondaryText }
+                            Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: "Clients sharing a folder can see the same link. It stays until the last client is unlinked."; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? root.nativeSummary(root.detailRow) : ""; color: root.secondaryText }
                             ActionButton { id: detailNative; theme: root.theme; objectName: "detailNativeActivation"; text: "Native activation for this skill…"; visible: root.tab === 1; enabled: !root.busy && root.canWrite && root.nativeReady && !!root.detailRow && root.detailRow.mode !== "copy"; onClicked: root.beginNative([root.detailRow], detailNative) }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: "Discovery is not proof of runtime enablement. Review tool-specific instructions before reuse."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
+                            Label { theme: root.theme; Layout.fillWidth: true; text: "Check the active client session to confirm which skills and tools are enabled."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
                         }
                     }
                 }
