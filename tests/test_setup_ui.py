@@ -274,6 +274,11 @@ class SetupTests(unittest.TestCase):
         self.press("catalogDetails")
         self.assertIsNone(self.item("catalogCheck-Available here"))
         self.assertEqual([r["action"] for r in backend.requests], ["list"])
+        self.assertFalse(self.item("catalogInclude-0").property("primary"))
+        self.assertFalse(self.item("applyChanges").property("enabled"))
+        content.approve()
+        self.assertEqual([r["action"] for r in backend.requests], ["list"])
+        self.press("catalogInclude-0")
         self.press("applyChanges")
         self.assertEqual(backend.requests[-1]["token"], "single")
 
@@ -308,6 +313,11 @@ class SetupTests(unittest.TestCase):
         content.setProperty("previewOperation", "register")
         backend.completed.emit({"preview": preview, "token": "unchanged"})
         QTest.qWait(60)
+        self.assertEqual(backend.requests[-1]["indices"], [1, 2])
+        self.assertFalse(self.item("applyChanges").property("enabled"))
+        backend.completed.emit({"catalogSelection": {"indices": [1, 2], "changes": preview["changes"]},
+                                "token": "subset"})
+        self.assertTrue(self.item("applyChanges").property("enabled"))
         control = self.item("catalogNotes")
         options = control.property("options").toVariant()
         values = [item["value"] for item in options]
@@ -347,8 +357,52 @@ class SetupTests(unittest.TestCase):
         self.choose_catalog_filter("catalogNotes", values.index("existing"))
         self.assertEqual(listing.property("count"), 1)
         self.assertIn("plain", self.text("catalogSourcePath"))
-        self.assertEqual(content.property("token"), "unchanged")
-        self.assertEqual([req["action"] for req in backend.requests], ["list"])
+        self.assertEqual(content.property("token"), "subset")
+        self.assertEqual([req["action"] for req in backend.requests], ["list", "catalog-selection"])
+
+    def test_escape_during_catalog_selection_cancels_review_without_closing(self):
+        backend = Backend(self.inventory(2, auto_open=False))
+        content = self.open(backend)
+        content.setProperty("previewOperation", "register")
+        preview = {"catalogSources": [{"name": name, "path": f"/{name}/SKILL.md", "added": True, "notes": []}
+                                      for name in ("one", "two")],
+                   "title": "Register original sources",
+                   "changes": [{"path": "/state.json", "action": "update", "reason": "metadata"}], "warnings": []}
+        backend.completed.emit({"preview": preview, "token": "both"})
+        QTest.qWait(40)
+        listing = self.item("catalogList")
+        listing.forceActiveFocus()
+        QTest.keyClick(self.window, Qt.Key.Key_Space)
+        self.assertEqual(backend.requests[-1]["action"], "catalog-selection")
+        backend.is_busy = True
+        backend.busyChanged.emit()
+        self.escape()
+        self.assertFalse(content.property("closing"))
+        backend.is_busy = False
+        backend.busyChanged.emit()
+        backend.completed.emit({"catalogSelection": {"indices": [1], "changes": preview["changes"]},
+                                "token": "second"})
+        QTest.qWait(40)
+        self.assertEqual(backend.requests[-1]["action"], "cancel")
+        self.assertFalse(content.property("preview"))
+        self.assertTrue(self.window.isVisible())
+
+        backend.completed.emit({"preview": preview, "token": "reopened"})
+        QTest.qWait(40)
+        self.press("catalogInclude-0")
+        self.assertEqual(backend.requests[-1]["action"], "catalog-selection")
+        backend.is_busy = True
+        backend.busyChanged.emit()
+        self.escape()
+        backend.failed.emit("The operation is still running.")
+        backend.is_busy = False
+        backend.busyChanged.emit()
+        backend.completed.emit({"catalogSelection": {"indices": [1], "changes": preview["changes"]},
+                                "token": "late-reply"})
+        self.assertEqual(backend.requests[-1]["action"], "cancel")
+        self.assertFalse(content.property("token"))
+        self.assertFalse(content.property("preview"))
+        self.assertTrue(self.window.isVisible())
 
     def test_catalog_filter_keeps_the_variable_name_when_details_show_a_default(self):
         ctx = Context(self.home, self.home / ".config", self.home / ".local/share")
@@ -450,7 +504,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.text("catalogSourcePath"), "/1/SKILL.md")
         self.choose_catalog_filter("catalogReference", values.index("state:Available"))
         self.assertEqual(listing.property("count"), 3)
-        self.assertIn("all 4", self.text("catalogApproval"))
+        self.assertIn("4 of 4 checked", self.text("catalogApproval"))
         self.press("applyChanges")
         self.assertEqual(backend.requests[-1]["token"], "original")
 
@@ -703,6 +757,46 @@ Item { property alias light: theme.light; property color outline: mark.border.co
         worker = transport.DesktopBackend(**options)
         self.workers.append(worker)
         return worker
+
+    def test_real_catalog_review_applies_only_checked_sources_across_filters(self):
+        ctx = Context(self.home, self.home / ".config", self.home / ".local/share")
+        storage.apply(catalog.initialize(ctx))
+        paths = []
+        for name, body in (("first", "Read the guide"), ("second", "Read ~/missing"), ("third", "Read the notes")):
+            folder = self.home / ".claude/skills" / name
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Example\n---\n{body}\n")
+            paths.append(str(folder / "SKILL.md"))
+        worker = self.bridge()
+        content = self.open(worker)
+        self.window.resize(780, 700)
+        content.navigate(0)
+        content.selectAll()
+        self.assertEqual([s["path"] for s in content.property("inventoryData")["skills"]], paths)
+        content.registerSelected()
+        self.wait(lambda: not worker.busy)
+        self.assertTrue(content.property("canApprovePreview"), content.property("message"))
+        self.assertIn("2 of 3 checked", self.text("catalogApproval"))
+        self.assertEqual([self.item(f"catalogInclude-{i}").property("primary") for i in range(3)],
+                         [True, False, True])
+        self.press("catalogAttention")
+        self.press("catalogToggleShown")
+        self.wait(lambda: not worker.busy)
+        self.assertIn("3 of 3 checked", self.text("catalogApproval"))
+        self.press("catalogReset")
+        listing = self.item("catalogList")
+        listing.forceActiveFocus()
+        QTest.keyClick(self.window, Qt.Key.Key_Space)
+        self.wait(lambda: not worker.busy)
+        self.assertFalse(self.item("catalogInclude-0").property("primary"))
+        self.item("catalogSearch").setProperty("text", "first")
+        QTest.qWait(50)
+        self.assertIn("2 of 3 checked", self.text("catalogApproval"))
+        self.assertIn("2 hidden by filters", self.text("catalogApproval"))
+        self.assertFalse(catalog.load(ctx)["sources"])
+        self.press("applyChanges")
+        self.wait(lambda: not worker.busy and not content.property("preview"))
+        self.assertEqual({row["name"] for row in catalog.load(ctx)["sources"].values()}, {"second", "third"})
 
     def test_real_backend_journey_from_empty_home_to_a_link(self):
         for name in ("pi", "claude"):

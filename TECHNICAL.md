@@ -118,7 +118,9 @@ Use **Sources & notes** to narrow the list. **Manual use** means the author requ
 
 **All references** filters by status or by a specific path, command, variable or client tool. The app shortens long labels and adds an identifier so similar entries stay distinct. It checks the original path up to 4,096 characters. **Check limit** means the skill contains more than 16 references.
 
-Menu counts cover the original batch. The result count reflects every active filter and search term. Press Enter on a row to toggle details. **Reset** clears the filters and search. **Update catalog** always applies to the entire batch.
+**Update catalog** saves only checked sources. Sources marked **Needs review** start unchecked. Press Space on a row to include or exclude it, or Enter to toggle details. **Check shown** and **Uncheck shown** affect only the filtered results. Searching, filtering and **Reset** leave your choices intact. The footer counts checked sources across the whole batch and shows how many the filters hide. Unchecking a source already in the Library leaves its saved entry alone.
+
+Changing which sources are checked updates the approval for that selection. The original five-minute deadline and file checks still apply. The app writes nothing until you choose **Update catalog**.
 
 Path filters keep the spelling from the skill. For example, `${XDG_CONFIG_HOME:-$HOME/.config}/hypr` and `~/.config/hypr` stay separate even when they point to the same folder. In **Details**, **Back** or Escape returns to the list while a reference check finishes.
 

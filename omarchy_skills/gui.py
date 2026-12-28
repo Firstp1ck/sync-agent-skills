@@ -103,7 +103,7 @@ class Bridge:
         if action == "cancel":
             self.pending = None
             return {"cancelled": True}
-        if action == "apply":
+        if action in ("apply", "catalog-selection"):
             token = text(request.get("token"), "token", limit=128)
             pending, self.pending = self.pending, None
             if pending is None or not secrets.compare_digest(token, pending["token"]):
@@ -111,6 +111,19 @@ class Bridge:
             if self.clock() - pending["created"] > PLAN_TTL:
                 raise SkillError("Preview expired; preview the operation again")
             plan = pending["plan"]
+            if action == "catalog-selection":
+                original = pending.get("original", plan)
+                if not isinstance(original, catalog.CatalogPlan):
+                    raise SkillError("Select sources in a catalog-only preview")
+                indices = request.get("indices")
+                # PySide converts JavaScript array numbers to doubles.
+                if isinstance(indices, list) and len(indices) <= len(original.catalog_ids):
+                    indices = [int(i) if type(i) is float and i.is_integer() else i for i in indices]
+                selected = original.select_catalog(indices)
+                token = secrets.token_urlsafe(32)
+                self.pending = {**pending, "token": token, "plan": selected, "original": original}
+                return {"catalogSelection": {"indices": indices, "changes": selected.preview()["changes"]},
+                        "token": token}
             if pending.get("runtime"):
                 result = runtime_transactions.apply(plan, pending["trusted_bridge"])
             elif pending.get("runtime_recovery"):

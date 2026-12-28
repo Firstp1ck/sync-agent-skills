@@ -55,6 +55,67 @@ class V2BridgeTests(CatalogSandbox):
             with self.subTest(mode=mode), self.assertRaises(SkillError): self.apply(preview)
         self.assertFalse((self.ctx.target("cursor") / "demo").exists())
 
+    def test_catalog_selection_preserves_aliases_and_omitted_library_entries(self):
+        existing, = self.register()
+        original = catalog.load(self.ctx)["sources"][existing]
+        alias = self.home / "alias"
+        alias.symlink_to(self.source, target_is_directory=True)
+        other = self.skill(self.home / "other/demo")
+        third = self.skill(self.home / "third/demo")
+        before = snapshot(self.home, links=True)
+        preview = self.request("register", paths=list(map(str, [alias, other, other / "SKILL.md", third])))
+        def choose(previous, indices):
+            return self.bridge.handle({"action": "catalog-selection", "indices": indices, "token": previous["token"]})
+        self.assertEqual(len(preview["preview"]["catalogSources"]), 3)
+        first = choose(preview, [0, 2])
+        final = choose(first, [1])
+        self.assertNotEqual(first["token"], final["token"])
+        self.assertEqual(snapshot(self.home, links=True), before)
+        self.apply(final)
+        saved = catalog.load(self.ctx)["sources"]
+        self.assertEqual(saved.pop(existing), original)
+        record, = saved.values()
+        self.assertEqual(record["provenance"], [str(other), str(other / "SKILL.md")])
+        self.assertEqual(record["path"], str(other / "SKILL.md"))
+
+    def test_unchanged_selection_can_be_expanded_again(self):
+        self.register()
+        other = self.skill(self.home / "other/demo")
+        preview = self.request("register", paths=[str(self.source), str(other)])
+        selected = self.bridge.handle({"action": "catalog-selection", "indices": [0], "token": preview["token"]})
+        self.assertEqual(selected["catalogSelection"]["changes"], [])
+        restored = self.bridge.handle({"action": "catalog-selection", "indices": [0, 1], "token": selected["token"]})
+        self.assertEqual(restored["catalogSelection"]["changes"], preview["preview"]["changes"])
+        self.apply(restored)
+        self.assertEqual(len(catalog.load(self.ctx)["sources"]), 2)
+
+    def test_catalog_selection_requires_valid_preview_and_preserves_its_deadline_and_guards(self):
+        other = self.skill(self.home / "other/demo")
+        def preview():
+            return self.request("register", paths=[str(self.source), str(other)])
+        def choose(previous, indices):
+            return self.bridge.handle({"action": "catalog-selection", "indices": indices, "token": previous["token"]})
+        for indices in ([], [False], [-1], [2], [0, 0], [0.5], ["0"], None):
+            with self.subTest(indices=indices), self.assertRaises(SkillError):
+                choose(preview(), indices)
+        with self.assertRaises(SkillError):
+            choose(self.sharing(), [0])
+        initial = preview()
+        choose(initial, [0])
+        with self.assertRaises(SkillError):
+            self.apply(initial)
+        initial = preview()
+        self.now = PLAN_TTL - 1
+        selected = choose(initial, [0])
+        self.now += 2
+        with self.assertRaisesRegex(SkillError, "expired"):
+            self.apply(selected)
+        selected = choose(preview(), [0])
+        (self.source / "SKILL.md").write_text("Changed")
+        with self.assertRaises(SkillError):
+            self.apply(selected)
+        self.assertEqual(catalog.load(self.ctx)["sources"], {})
+
     def test_more_than_five_registry_instances_and_same_list_selection(self):
         instances = [{"instance_id": f"cursor-{number}", "client": "cursor"} for number in range(7)]
         listed = self.bridge.handle({"action": "list", "instances": instances})

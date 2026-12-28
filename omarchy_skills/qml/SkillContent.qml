@@ -38,6 +38,7 @@ Item {
         && nativeSources.length * (nativeSelection === "subset" ? targetEnvironments.length : configuredLocal.length) <= (nativeActivation.maxCells || 4096)
     property var instances: []
     property bool catalogOnly: false
+    property bool cancelCatalogOnReply: false
     property string linkOperation: "attach"
     property var preview: null
     property string previewOperation: ""
@@ -108,6 +109,7 @@ Item {
     readonly property var downgrade: maintenance.downgrade || ({ available: false, reason: "Downgrade is unavailable from this backend." })
     readonly property bool maintenancePreview: ["recover", "reconcile", "prepare-downgrade"].indexOf(previewOperation) >= 0
     readonly property bool canApprovePreview: !!preview && !busy && token !== "" && preview.ready !== false
+        && previewPane.selectionReady
         && (!maintenancePreview || preview.ready === true)
         && !maintenanceChoicesChanged && !runtimeChoicesChanged
         && (!runtimePreview || (preview.ready === true && preview.externalChange === true && preview.requiresApproval === true
@@ -352,6 +354,7 @@ Item {
         request({ action: "setup-preference", autoOpen: value })
     }
     function close() {
+        cancelCatalogOnReply = false
         preview = null
         token = ""
         dialog = ""
@@ -366,6 +369,10 @@ Item {
     }
     function dismiss() {
         if (dialog === "details") { cancelDialog(); return }
+        if (busy && previewPane.catalogOnly && !previewPane.selectionReady) {
+            cancelCatalogOnReply = true
+            return
+        }
         if (busy) { close(); return }
         if (preview || dialog) cancelDialog()
         else close()
@@ -645,6 +652,19 @@ Item {
                 root.message = "Version inspection complete. Settings unchanged; runtime: not verified. Request a new preview to qualify native configuration."
             } else if (result.runtimeProfile) {
                 runtimeEditor.receiveInspection(result.runtimeProfile)
+            } else if (result.catalogSelection) {
+                if (!previewPane.catalogOnly) {
+                    // A timeout can dismiss the review while the worker is still running.
+                    root.backend.send({action: "cancel"})
+                    return
+                }
+                if (root.cancelCatalogOnReply) {
+                    root.cancelCatalogOnReply = false
+                    root.cancelDialog()
+                    return
+                }
+                previewPane.selectedCatalog(result.catalogSelection)
+                root.token = typeof result.token === "string" ? result.token : ""
             } else if (result.preview) {
                 root.preview = result.preview
                 root.token = typeof result.token === "string" ? result.token : ""
@@ -657,6 +677,7 @@ Item {
                 root.downgradeConfirmed = false
                 root.runtimeChoicesChanged = false
                 root.message = "Review the exact paths and warnings before applying."
+                previewPane.startCatalog()
             } else if (result.applied) {
                 root.preview = null
                 root.token = ""
@@ -686,6 +707,7 @@ Item {
             }
         }
         function onFailed(error) {
+            root.cancelCatalogOnReply = false
             if (root.tab === 7) compatibilityView.fail()
             root.messageError = true
             root.message = error
@@ -876,7 +898,7 @@ Item {
                 anchors.margins: root.theme.space(root.theme.inset)
                 spacing: root.theme.space(root.theme.gap)
                 visible: !!root.preview || root.dialog !== ""
-                Preview { Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !!root.preview }
+                Preview { id: previewPane; Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !!root.preview }
                 RuntimeProfileDialog { id: runtimeEditor; objectName: "runtimeEditor"; Layout.fillWidth: true; Layout.fillHeight: true; host: root; visible: !root.preview && (root.dialog === "runtime-profile" || root.dialog === "runtime-recovery") }
                 ColumnLayout {
                     Layout.fillWidth: true

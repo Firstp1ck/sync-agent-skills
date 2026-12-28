@@ -9,7 +9,7 @@ ColumnLayout {
     required property var preview
     required property var notices
     readonly property var theme: host.theme
-    function prepare(source) {
+    function prepare(source, index) {
         const refs = []
         const states = []
         const categories = []
@@ -35,10 +35,37 @@ ColumnLayout {
         const review = overview.some(item => item.attention)
         const annotated = review || source.manualUse || categories.length > 0 || extra.length > 0
         const first = (a, b) => Number(!!b.attention) - Number(!!a.attention)
-        return Object.assign({}, source, {references: refs, referenceStates: states,
+        return Object.assign({}, source, {sourceIndex: index, references: refs, referenceStates: states,
             overview: overview.sort(first), details: details.sort(first), categories, extra, review, annotated})
     }
-    readonly property var sources: preview ? preview.catalogSources.map(source => view.prepare(source)) : []
+    readonly property var sources: preview ? preview.catalogSources.map((source, index) => view.prepare(source, index)) : []
+    property var overrides: ({})
+    property var approved: null
+    readonly property var checkedIndices: sources.filter(source => view.included(source)).map(source => source.sourceIndex)
+    readonly property bool current: approved ? checkedIndices.join(",") === approved.indices.join(",")
+                                             : checkedIndices.length === sources.length
+    readonly property var changes: !preview || !current || !checkedIndices.length ? []
+                                   : approved ? approved.changes : preview.changes
+    readonly property bool editable: !!preview && preview.changes.length > 0 && !host.busy && host.token !== ""
+    readonly property bool allShown: results.every(source => view.included(source))
+    readonly property int hiddenChecked: checkedIndices.length - results.filter(source => view.included(source)).length
+    function included(source) {
+        const choice = overrides[source.sourceIndex]
+        return choice === undefined ? !source.review : choice
+    }
+    function setIncluded(rows, include) {
+        if (!editable) return
+        const choices = Object.assign({}, overrides)
+        for (const source of rows) choices[source.sourceIndex] = include
+        overrides = choices
+        refreshSelection()
+    }
+    function refreshSelection() {
+        if (!editable || !checkedIndices.length || current) return
+        const previous = host.token
+        host.token = ""
+        host.request({action: "catalog-selection", token: previous, indices: checkedIndices})
+    }
     readonly property bool single: sources.length === 1
     readonly property int added: sources.filter(function(source) { return source.added }).length
     readonly property int annotated: sources.filter(source => source.annotated).length
@@ -118,6 +145,8 @@ ColumnLayout {
         search.clear()
     }
     onPreviewChanged: {
+        overrides = ({})
+        approved = null
         expandedPaths = ({})
         resetFilters()
         notes.close()
@@ -142,7 +171,6 @@ ColumnLayout {
             visible: !view.single && view.attentionCount > 0
             text: "Needs review · " + view.attentionCount
             primary: view.attentionOnly
-            check: true
             Accessible.checkable: true
             Accessible.checked: view.attentionOnly
             hint: "Show missing requirements, unresolved checks and notes that need a decision"
@@ -170,15 +198,26 @@ ColumnLayout {
             id: summaryBody
             width: summary.availableWidth - view.theme.space(12)
             spacing: view.theme.space(5)
-            Label {
-                theme: view.theme
-                objectName: "catalogCounts"
+            RowLayout {
                 visible: !view.single
                 width: parent.width
-                text: view.added + (view.added === 1 ? " new source" : " new sources")
-                    + (view.sources.length > view.added ? "   ·   " + (view.sources.length - view.added) + " already in Library" : "")
-                    + (view.filtered ? "   ·   Showing " + view.results.length + " of " + view.sources.length : "")
-                font.bold: true
+                Label {
+                    theme: view.theme
+                    objectName: "catalogCounts"
+                    Layout.fillWidth: true
+                    text: view.added + (view.added === 1 ? " new source" : " new sources")
+                        + (view.sources.length > view.added ? "   ·   " + (view.sources.length - view.added) + " already in Library" : "")
+                        + (view.filtered ? "   ·   Showing " + view.results.length + " of " + view.sources.length : "")
+                    font.bold: true
+                    wrapMode: Text.Wrap
+                }
+                ActionButton {
+                    theme: view.theme
+                    objectName: "catalogToggleShown"
+                    enabled: view.editable && view.results.length > 0
+                    text: view.allShown ? "Uncheck shown" : "Check shown"
+                    onClicked: view.setIncluded(view.results, !view.allShown)
+                }
             }
             Label {
                 theme: view.theme
@@ -194,7 +233,7 @@ ColumnLayout {
                     objectName: "catalogFile"
                     theme: view.theme
                     width: parent.width
-                    text: (modelData.action === "update" ? "Will update" : modelData.action) + "   " + view.host.displayPath(modelData.path)
+                    text: "Catalog   " + view.host.displayPath(modelData.path)
                     color: view.host.secondaryText
                     font.pixelSize: view.theme.font.bodySmall
                     wrapMode: Text.Wrap
@@ -274,6 +313,7 @@ ColumnLayout {
         }
         Keys.onReturnPressed: toggleCurrent()
         Keys.onEnterPressed: toggleCurrent()
+        Keys.onSpacePressed: if (currentItem) currentItem.toggleIncluded()
         onModelChanged: positionViewAtBeginning()
         onCurrentIndexChanged: if (activeFocus && currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
         Controls.ScrollBar.vertical: Controls.ScrollBar {}
@@ -291,12 +331,26 @@ ColumnLayout {
             readonly property var overview: modelData.overview || []
             readonly property bool canExpand: overview.length > 0
             readonly property bool expanded: !!view.expandedPaths[modelData.path]
+            readonly property bool included: view.included(modelData)
+            function toggleIncluded() { view.setIncluded([modelData], !included) }
             function toggle() { view.toggleDetails(modelData.path) }
             width: list.width - view.theme.space(12)
             spacing: view.theme.space(4)
             topPadding: view.theme.space(8)
             RowLayout {
                 width: row.width
+                ActionButton {
+                    theme: view.theme
+                    objectName: "catalogInclude-" + row.modelData.sourceIndex
+                    enabled: view.editable
+                    check: true
+                    primary: row.included
+                    horizontalPadding: 0
+                    Accessible.name: "Include " + row.modelData.name + " · " + view.host.displayPath(row.modelData.path)
+                    Accessible.checkable: true
+                    Accessible.checked: row.included
+                    onClicked: row.toggleIncluded()
+                }
                 Label {
                     theme: view.theme
                     Layout.fillWidth: true
@@ -308,8 +362,9 @@ ColumnLayout {
                 }
                 Label {
                     theme: view.theme
-                    text: row.modelData.added ? "New" : "In Library"
-                    color: row.modelData.added ? view.theme.accent : view.host.secondaryText
+                    text: row.modelData.review ? (row.modelData.added ? "Needs review" : "In Library · Needs review")
+                                               : row.modelData.added ? "New" : "In Library"
+                    color: row.modelData.review ? view.theme.warning : row.modelData.added ? view.theme.accent : view.host.secondaryText
                     font.pixelSize: view.theme.font.bodySmall
                 }
                 ActionButton {

@@ -18,10 +18,14 @@ ColumnLayout {
     readonly property var nativeCells: activation ? (activation.cells || []) : []
     readonly property int nativePageSize: 25
     readonly property var nativePage: nativeCells.slice(host.nativeReviewPage * nativePageSize, (host.nativeReviewPage + 1) * nativePageSize)
-    readonly property int changeCount: host.preview ? (host.preview.changes || []).length : 0
+    readonly property int changeCount: catalogOnly ? catalog.changes.length : host.preview ? (host.preview.changes || []).length : 0
+    readonly property bool selectionReady: !catalogOnly || (catalog.current && changeCount > 0)
+    function startCatalog() { if (catalogOnly) catalog.refreshSelection() }
+    function selectedCatalog(selection) { catalog.approved = selection }
     spacing: view.theme.space(14)
     onVisibleChanged: if (visible) Qt.callLater(function() { if (view.visible) (view.catalogOnly ? footerCancel : cancelButton).forceActiveFocus() })
     CatalogReview {
+        id: catalog
         Layout.fillWidth: true
         Layout.fillHeight: true
         visible: view.catalogOnly
@@ -161,9 +165,13 @@ ColumnLayout {
                 verticalAlignment: Text.AlignVCenter
                 color: view.host.secondaryText
                 font.pixelSize: view.theme.font.bodySmall
-                text: !view.catalogOnly ? "" : !view.changeCount ? "Nothing to update. Cancel to go back."
-                    : view.host.preview.catalogSources.length === 1 ? "Expires in 5 minutes."
-                    : "Applies to all " + view.host.preview.catalogSources.length + " sources, even when filtered. Expires in 5 minutes."
+                text: !view.catalogOnly ? "" : !view.host.preview.changes.length ? "Nothing to update. Cancel to go back."
+                    : !catalog.checkedIndices.length ? "No sources checked. Check a source to include it."
+                    : !catalog.current ? "Updating selection…"
+                    : !view.changeCount ? "Checked sources are already up to date."
+                    : catalog.checkedIndices.length + " of " + catalog.sources.length + " checked"
+                      + (catalog.hiddenChecked ? " · " + catalog.hiddenChecked + " hidden by filters" : "")
+                      + " · 5 minutes from preview"
             }
             ActionButton { id: footerCancel; theme: view.theme; text: view.activation || view.host.runtimePreview ? "Back to choices" : "Cancel"; enabled: !view.host.busy; onClicked: view.host.returnFromPreview() }
             ActionButton {
@@ -189,7 +197,7 @@ ColumnLayout {
                     : view.host.previewOperation === "recover" ? "Apply strict recovery"
                     : view.host.previewOperation === "runtime-profile" ? "Save whole profile"
                     : view.host.previewOperation === "runtime-recovery" ? "Apply runtime recovery"
-                    : view.catalogOnly && view.changeCount > 0 ? "Update catalog"
+                    : view.catalogOnly && view.host.preview.changes.length > 0 ? "Update catalog"
                     : view.changeCount > 0 ? "Apply changes" : "Nothing to apply"
                 primary: true
                 enabled: view.host.canApprovePreview

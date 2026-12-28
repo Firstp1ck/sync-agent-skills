@@ -267,7 +267,38 @@ class CatalogPlan(Plan):
         self.registry = envs.detect(ctx, instances=instances, environ=self.environ) if registry else None
         self._preflight_checks = 0
         self.catalog_sources = []
+        self.catalog_ids = []
         self.pi_tools = PiToolIndex(ctx)
+
+    def select_catalog(self, indices):
+        """Narrow the original catalog-only snapshot without rescanning or changing its guards."""
+        if (not self.catalog_ids or len(self.changes) != 1
+                or self.changes[0].path != self.ctx.state / "state.json"):
+            raise SkillError("Select sources in a catalog-only preview")
+        if (not isinstance(indices, list) or not 0 < len(indices) <= len(self.catalog_ids)
+                or any(type(i) is not int or not 0 <= i < len(self.catalog_ids) for i in indices)
+                or indices != sorted(set(indices))):
+            raise SkillError("Select distinct sources from this preview")
+        if len(indices) == len(self.catalog_ids):
+            return self
+        change = copy.copy(self.changes[0])
+        before = json.loads(node_bytes(change.before))
+        after = json.loads(node_bytes(change.after))
+        selected = set(indices)
+        for i, source_id in enumerate(self.catalog_ids):
+            if i in selected:
+                continue
+            if source_id in before["sources"]:
+                after["sources"][source_id] = before["sources"][source_id]
+            else:
+                del after["sources"][source_id]
+        validate(self.ctx, after)
+        change.after = json_node(after)
+        plan = copy.copy(self)
+        plan.changes = [] if change.after == change.before else [change]
+        plan.catalog_sources = [self.catalog_sources[i] for i in indices]
+        plan.catalog_ids = [self.catalog_ids[i] for i in indices]
+        return plan
 
     def verify_roots(self):
         super().verify_roots()
@@ -436,6 +467,7 @@ def register(ctx, paths, environment_ids=None, *, instances=(), environ=None):
             if environment_ids is None:
                 # Group by the resolved source, since different originals can share a name.
                 plan.catalog_sources.append(_catalog_source(source, added))
+                plan.catalog_ids.append(source_id)
             for environment_id in dict.fromkeys(environment_ids or []):
                 _attach_one(plan, data, source_id, record, source, environment_id)
     _finish(plan, data)
