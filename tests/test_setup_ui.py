@@ -206,6 +206,36 @@ class SetupTests(unittest.TestCase):
         QTest.qWait(60)
         self.assertEqual(control.property("currentIndex"), index)
 
+    def test_catalog_filter_keeps_the_variable_name_when_details_show_a_default(self):
+        ctx = Context(self.home, self.home / ".config", self.home / ".local/share")
+        storage.apply(catalog.initialize(ctx))
+        (self.home / ".pi/agent").mkdir(parents=True)
+        paths = []
+        for name, body in (("memory", "In Pi, `$PI_CODING_AGENT_DIR` or `~/.pi/agent/`."),
+                           ("other", "Example: $PI_CODING_AGENT_DIR")):
+            folder = self.home / name
+            folder.mkdir()
+            (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Example\n---\n{body}")
+            paths.append(folder)
+        preview = catalog.register(ctx, paths).preview()
+        backend = Backend(self.inventory(2))
+        content = self.open(backend)
+        self.window.resize(760, 640)
+        content.setProperty("previewOperation", "register")
+        backend.completed.emit({"preview": preview, "token": "fixture"})
+        QTest.qWait(60)
+        options = self.item("catalogReference").property("options").toVariant()
+        values = [item["value"] for item in options]
+        self.assertIn("state:Unknown", values)
+        self.assertIn("ref:$PI_CODING_AGENT_DIR", values)
+        self.choose_catalog_filter("catalogReference", values.index("state:Using default"))
+        self.assertEqual(self.item("catalogList").property("count"), 1)
+        self.assertEqual(self.text("catalogCheck-Using default"), "$PI_CODING_AGENT_DIR")
+        self.press("catalogDetails")
+        self.assertEqual(self.text("catalogCheck-Using default"), "$PI_CODING_AGENT_DIR → ~/.pi/agent/")
+        self.choose_catalog_filter("catalogReference", values.index("ref:$PI_CODING_AGENT_DIR"))
+        self.assertEqual(self.item("catalogList").property("count"), 2)
+
     def test_catalog_filters_combine_reference_and_note_categories_with_search(self):
         backend = Backend(self.inventory(2))
         content = self.open(backend)

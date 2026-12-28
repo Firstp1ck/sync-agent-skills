@@ -15,6 +15,7 @@ from .common import clean, digest, node_bytes
 _MAX_REFERENCES = 16
 _MAX_POLICY_BYTES = 64 * 1024
 _MAX_LABEL = 240
+_VARIABLE_CONTEXT = 160
 _HOME = r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+)/"
 _REFERENCE = re.compile(
     rf"(?P<quoted>(?P<quote>[`'\"]){_HOME}[^`'\"\n]{{0,1024}}(?P=quote))"
@@ -131,10 +132,60 @@ def _path_note(label: str, home: Path) -> Check:
         return unchecked
 
 
+def _variable_use(match: re.Match) -> tuple[str, str | None]:
+    """Classify explicit instructions only. Never expand or display a shell word."""
+    token = match[0]
+    name = token.strip("${}")
+    before = match.string[max(0, match.start() - _VARIABLE_CONTEXT):match.start()]
+    after = match.string[match.end():match.end() + _VARIABLE_CONTEXT]
+    expansion = token.startswith("${") and not token.endswith("}")
+    operator = re.match(r"(:?[-?])([^{}\n]*)\}", after) if expansion else None
+    if name in os.environ and not (operator and operator[1].startswith(":") and not os.environ[name]):
+        return "Configured", None
+    if expansion:
+        if operator and operator[1].endswith("?"):
+            return "Missing", None
+        if operator and re.fullmatch(r"[\w./-]+", operator[2]):
+            return "Using default", "Shell fallback"
+        return "Unknown", None
+
+    left = before.rsplit("\n", 1)[-1].rstrip("`")
+    right = after.split("\n", 1)[0].lstrip("`")
+    line = (left + "$VAR" + right).strip()
+    if re.fullmatch(r"(?:[-*] )?(?:required:\s*\$VAR|\$VAR is required)\.?", line, re.I):
+        return "Missing", None
+    default = re.fullmatch(r" defaults to `(~/[^`]+)`\.?\s*", right, re.I)
+    if default:
+        return "Using default", default[1]
+    # The Pi instructions document both the default root and paths relative to it.
+    if name == "PI_CODING_AGENT_DIR" and (
+            re.match(r" or `?~/\.pi/agent/?(?:[` ;,.)]|$)", right)
+            or re.search(r"~/\.pi/agent/[^\s`]+`? \(or $", left) and right.startswith("/")):
+        return "Using default", "~/.pi/agent/"
+    # patch-md can also reuse a legacy directory, so avoid promising a fixed path.
+    if name == "PI_AGENT_DIR" and re.match(r"/patch-state`? if set[;,] otherwise the OS user state directory", right):
+        if not (os.environ.get("PATCH_MD_STATE_DIR") or os.environ.get("PI_PATCH_STATE_DIR")):
+            return "Using default", "patch-md state directory"
+    return "Unknown", None
+
+
+def _variable_note(label: str, uses: set[tuple[str, str | None]], home: Path) -> Check:
+    # A skill may mention the same variable first in prose and later in a command.
+    # Conflicting instructions cannot establish a single requirement.
+    if len(uses) > 1:
+        uses.discard(("Unknown", None))
+    status, fallback = next(iter(uses)) if len(uses) == 1 else ("Unknown", None)
+    if fallback and fallback.startswith("~/") and (clean(fallback) != fallback or _path_note(fallback, home).label != "Available"):
+        status, fallback = "Unknown", None
+    detail = f"{label} → {fallback}" if fallback else label
+    return Check(status, label, {status: detail}, status in ("Unknown", "Missing"), reference=label)
+
+
 def reference_notes(text: str, home: Path | None) -> list[Check]:
     """Check references only for selected sources. Never run commands or show variable values."""
     notes = []
     seen = set()
+    variables: dict[str, tuple[int, set[tuple[str, str | None]]]] = {}
     for match in _REFERENCE.finditer(text):
         kind = match.lastgroup
         label = match.group(kind)
@@ -144,6 +195,13 @@ def reference_notes(text: str, home: Path | None) -> list[Check]:
             label = label.removesuffix(":")
             if not label.endswith(".."):
                 label = label.removesuffix(".")
+        elif kind == "env" and home is not None:
+            name = label.strip("${}")
+            if name in variables:
+                variables[name][1].add(_variable_use(match))
+                continue
+            if label.startswith("${") and not label.endswith("}"):
+                label += "}"
         if label in seen:
             continue
         if len(seen) == _MAX_REFERENCES:
@@ -161,12 +219,14 @@ def reference_notes(text: str, home: Path | None) -> list[Check]:
         elif home is None:
             check = Check("Unchecked", label, {"Unchecked": label}, True)
         elif kind == "env":
-            status = "Set" if label.strip("${}") in os.environ else "Unset"
-            check = Check(status, label, {status + " here": label}, status == "Unset")
+            variables[label.strip("${}")] = (len(notes), {_variable_use(match)})
+            check = Check("Unchecked", label, {"Unchecked": label})
         elif kind in ("pi", "command"):
             status = "Available" if shutil.which(label) else "Missing"
             check = Check(status, label, {status + " on PATH": label}, status == "Missing")
         else:
             check = _path_note(label, home)
         notes.append(replace(check, reference=label))
+    for index, uses in variables.values():
+        notes[index] = _variable_note(notes[index].value, uses, home)
     return notes

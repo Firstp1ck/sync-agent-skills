@@ -108,7 +108,17 @@ Counts in the menus cover the original batch. The result count reflects both fil
 
 - **Available here** means the app can read the file or read and enter the folder. Checks cover literal home paths such as `~/docs/guide.md` and `$HOME/docs/`. Dynamic paths and targets outside your home stay unchecked.
 - **Available on PATH** means the app found the command without running it. It recognizes `pi install` and common inline commands such as `git diff`. Client tools like `archwiki_search` need a separate check inside the client.
-- **Set here** reports whether a named Pi, Claude or Codex variable exists in the app environment. Its value stays private. A client can have different permissions, variables and commands.
+
+For Pi, Claude and Codex environment variables, the app checks its own environment. A client may see different settings. Variable values stay private.
+
+| Status | Meaning |
+| --- | --- |
+| Configured | The variable is set in the app's environment. |
+| Using default | The skill supplies a fallback. **Details** shows the path or type of fallback. |
+| Unknown | The app can't tell whether you need to set the variable. |
+| Missing | The skill explicitly requires the variable and the app found no fallback. |
+
+The app recognizes simple shell expressions such as `${PI_MODE:-quiet}` and `${PI_MODE:?required}`, explicit requirements, and some documented defaults. For example, when a skill offers `~/.pi/agent/` as an alternative to `$PI_CODING_AGENT_DIR`, the app checks that it can read the folder. This check reads the instructions without running the skill.
 
 For `disable-model-invocation: true`, the notes describe documented behavior. They do not test the installed client or change its settings.
 

@@ -274,14 +274,21 @@ ColumnLayout {
                         Layout.alignment: Qt.AlignTop
                         topPadding: view.theme.space(6)
                         text: group.modelData.label
-                        color: group.modelData.attention ? view.theme.warning : view.host.secondaryText
+                        color: {
+                            switch (group.modelData.label) {
+                            case "Configured": return view.theme.success
+                            case "Using default": return view.theme.accent
+                            case "Missing": return view.theme.urgent
+                            default: return group.modelData.attention ? view.theme.warning : view.host.secondaryText
+                            }
+                        }
                     }
                     Label {
                         theme: view.theme
                         objectName: "catalogCheck-" + group.modelData.label
                         Layout.fillWidth: true
                         topPadding: view.theme.space(6)
-                        text: group.modelData.items.join(row.expanded ? "\n" : "  ·  ")
+                        text: (group.modelData.displayItems || group.modelData.items).join(row.expanded ? "\n" : "  ·  ")
                         wrapMode: Text.Wrap
                     }
                 }

@@ -8,6 +8,7 @@ QtObject {
     property color foreground: light ? "#182333" : "#cdd6f4"
     property color muted: light ? "#4a5768" : "#a6adc8"
     property color accent: light ? "#2859a8" : "#96d8ff"
+    property color success: light ? "#187046" : "#a6e3a1"
     property color warning: light ? "#805200" : "#f9e2af"
     property color urgent: light ? "#a52a37" : "#ff7b92"
     property color hover: light ? "#dce6f5" : "#122646"

@@ -377,6 +377,8 @@ def _catalog_source(source, added):
                 if state:
                     group["referenceState"] = state
                 group["items"].append(check.reference if state else value)
+                if state == "Using default":
+                    group.setdefault("displayItems", []).append(value)
         row["overview"] = sorted(groups.values(), key=lambda group: not group["attention"])
         row["details"] = list(expanded.values())
         details = {check.detail for check in source.checks}

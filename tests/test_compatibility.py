@@ -94,10 +94,54 @@ class CompatibilityTests(CatalogSandbox):
             notes = self.notes("Use pi install, archwiki_search, $PI_KEY, ${CODEX_HOME} and ~/src/*.")
         joined = " ".join(notes)
         for phrase in ("Available on PATH · pi", "Client tool unverified · archwiki_search",
-                       "Set here · $PI_KEY", "Unset here · ${CODEX_HOME}", "Unchecked · ~/src/*"):
+                       "Configured · $PI_KEY", "Unknown · ${CODEX_HOME}", "Unchecked · ~/src/*"):
             self.assertIn(phrase, joined)
         self.assertNotIn("private", joined)
         self.assertFalse((self.home / "ran").exists())
+
+    def test_variable_filters_keep_exact_names_and_hide_values(self):
+        with patch.dict(os.environ, {"PI_KEY": "private"}):
+            self.notes("Use $PI_KEY and $CLAUDE_EXAMPLE.\n"
+                       "Required: `$CODEX_TOKEN`\n"
+                       "Run `echo ${PI_MODE:-quiet}`.")
+            row = catalog.register(self.ctx, [self.source]).preview()["catalogSources"][0]
+        self.assertEqual({group["referenceState"]: group["items"] for group in row["details"]}, {
+            "Configured": ["$PI_KEY"], "Unknown": ["$CLAUDE_EXAMPLE"],
+            "Missing": ["$CODEX_TOKEN"], "Using default": ["${PI_MODE}"],
+        })
+        self.assertEqual({group["label"] for group in row["overview"] if group["attention"]},
+                         {"Unknown", "Missing"})
+        self.assertNotIn("private", json.dumps(row))
+        self.assertNotIn("quiet", json.dumps(row))
+        self.assertEqual(row["otherNotes"], [])
+
+    def test_documented_pi_fallbacks_are_specific_to_the_skill(self):
+        (self.home / ".pi/agent").mkdir(parents=True)
+        for text in ("In Pi, `$PI_CODING_AGENT_DIR` or `~/.pi/agent/`; ask if unknown.",
+                     "Default: in Pi, `~/.pi/agent/drafts/skills/<name>` (or `$PI_CODING_AGENT_DIR/drafts/skills/<name>`)."):
+            self.assertIn("Using default · $PI_CODING_AGENT_DIR → ~/.pi/agent/", self.notes(text))
+        self.assertIn("Using default · $PI_AGENT_DIR → patch-md state directory", self.notes(
+            "Store in `$PI_AGENT_DIR/patch-state` if set; otherwise the OS user state directory."))
+        self.assertIn("Using default · $CLAUDE_ROOT → ~/.pi/agent/", self.notes(
+            "`$CLAUDE_ROOT` defaults to `~/.pi/agent/`."))
+        self.assertIn("Unknown · $PI_CODING_AGENT_DIR", self.notes("Example: $PI_CODING_AGENT_DIR"))
+        (self.home / ".pi/agent").rmdir()
+        notes = self.notes("Use `$PI_CODING_AGENT_DIR` or `~/.pi/agent/`.")
+        self.assertIn("Unknown · $PI_CODING_AGENT_DIR", notes)
+        self.assertIn("Missing here · ~/.pi/agent/", notes)
+
+    def test_ambiguous_or_conditional_variable_instructions_stay_unknown(self):
+        for text in ("$PI_MODE is required only on Linux.", "`$PI_MODE` is optional.",
+                     "Required: $PI_MODE\nUse ${PI_MODE:-quiet}.", "$PI_MODE is not required.",
+                     "On Linux, $PI_MODE is required.", "Use $PI_MODE or $PI_OTHER."):
+            self.assertIn("Unknown · $PI_MODE", self.notes(text))
+        self.assertIn("Missing · ${PI_MODE}", self.notes("Use ${PI_MODE:?choose a mode}"))
+        self.assertIn("Missing · $PI_MODE", self.notes("$PI_MODE is required."))
+        self.assertIn("Unknown · ${PI_MODE}", self.notes("Use ${PI_MODE:-$OTHER}"))
+        with patch.dict(os.environ, {"PI_MODE": ""}):
+            self.assertIn("Missing · ${PI_MODE}", self.notes("Use ${PI_MODE:?required}"))
+            self.assertIn("Using default · ${PI_MODE} → Shell fallback", self.notes("${PI_MODE:-quiet}"))
+            self.assertIn("Configured · ${PI_MODE}", self.notes("${PI_MODE-quiet}"))
 
     def test_reference_checks_are_bounded_and_only_on_request(self):
         body = " ".join("~/reference-" + str(i) for i in range(100))
