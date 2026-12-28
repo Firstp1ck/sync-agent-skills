@@ -372,11 +372,11 @@ def _catalog_source(source, added):
             for label, value in check.rows.items():
                 # Use the existing detail items as filter keys. A second copy
                 # of every path can exceed the desktop response limit.
-                state = check.label if check.reference is not None else None
+                state = check.label if check.references else None
                 group = expanded.setdefault((label, state), {"label": label, "items": [], "attention": check.attention})
                 if state:
                     group["referenceState"] = state
-                group["items"].append(check.reference if state else value)
+                group["items"].extend(check.references or (value,))
                 if state == "Using default":
                     group.setdefault("displayItems", []).append(value)
         row["overview"] = sorted(groups.values(), key=lambda group: not group["attention"])

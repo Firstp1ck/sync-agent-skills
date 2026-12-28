@@ -299,7 +299,9 @@ class Bridge:
 
 def serve(bridge: Bridge, stream=None, output=None):
     stream = stream or sys.stdin.buffer
-    output = output or sys.stdout
+    if output is None:
+        output = sys.stdout
+        output.reconfigure(encoding="utf-8", errors="backslashreplace")
     while not bridge.stopping:
         line = stream.readline(MAX_REQUEST + 1)
         if not line:
@@ -322,7 +324,11 @@ def serve(bridge: Bridge, stream=None, output=None):
                 reply["nativeActivation"] = exc.details
             if isinstance(exc, runtime_policy.ProfileBlocked):
                 reply["runtimeProfile"] = exc.details
-        print(json.dumps(reply, ensure_ascii=True, separators=(",", ":")), file=output, flush=True)
+        # Escaping a non-BMP path takes 12 bytes per character instead of four.
+        # Keep catalog previews in UTF-8 within the existing desktop reply limit.
+        preview = reply.get("result", {}).get("preview")
+        catalog_preview = isinstance(preview, dict) and "catalogSources" in preview
+        print(json.dumps(reply, ensure_ascii=not catalog_preview, separators=(",", ":")), file=output, flush=True)
 
 
 def main():

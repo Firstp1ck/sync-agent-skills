@@ -62,7 +62,7 @@ ColumnLayout {
         if (view.referenceFilter.startsWith("ref:") && !source.references.includes(view.referenceFilter.slice(4))) return false
         if (view.referenceFilter.startsWith("state:") && !source.referenceStates.includes(view.referenceFilter.slice(6))) return false
         return !view.query || [source.name, source.path, view.host.displayPath(source.path)]
-            .concat(source.notes).some(function(value) { return value.toLowerCase().includes(view.query) })
+            .concat(source.notes, source.references).some(function(value) { return value.toLowerCase().includes(view.query) })
     })
     function resetFilters() {
         noteFilter = "all"

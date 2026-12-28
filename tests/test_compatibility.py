@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from unittest.mock import patch
@@ -5,7 +6,7 @@ from unittest.mock import patch
 from test_catalog_v2 import CatalogSandbox
 from omarchy_skills import catalog
 from omarchy_skills.common import snapshot
-from omarchy_skills.gui import Bridge
+from omarchy_skills.gui import Bridge, serve
 from omarchy_skills.skills import discover
 
 
@@ -142,6 +143,80 @@ class CompatibilityTests(CatalogSandbox):
             self.assertIn("Missing · ${PI_MODE}", self.notes("Use ${PI_MODE:?required}"))
             self.assertIn("Using default · ${PI_MODE} → Shell fallback", self.notes("${PI_MODE:-quiet}"))
             self.assertIn("Configured · ${PI_MODE}", self.notes("${PI_MODE-quiet}"))
+
+    def _registration_batch(self, instructions):
+        paths = []
+        for i in range(1000):
+            folder = self.home / f"source-{i}"
+            folder.mkdir()
+            (folder / "SKILL.md").write_text(
+                f"---\nname: skill-{i}\ndescription: Sample.\n---\n{instructions}\n")
+            paths.append(folder)
+        return paths
+
+    def test_shared_defaults_fit_desktop_reply_at_registration_limit(self):
+        fallback = "~/" + ("\U00010400" * 43 + "/") * 3
+        (self.home / fallback[2:]).mkdir(parents=True)
+        variables = [f"$PI_MODE_{i}" for i in range(15)]
+        instructions = "\n".join(f"`{var}` defaults to `{fallback}`." for var in variables)
+        paths = self._registration_batch(instructions)
+        preview = catalog.register(self.ctx, paths).preview()
+        self.assertEqual(len(preview["catalogSources"]), 1000)
+        reply = json.dumps({"id": 1, "result": {"preview": preview}}, ensure_ascii=True, separators=(",", ":"))
+        self.assertLess(len(reply), 32 * 1024 * 1024)
+        for row in preview["catalogSources"]:
+            group, = [g for g in row["details"] if g.get("referenceState") == "Using default"]
+            self.assertEqual(group["items"], variables)
+            self.assertEqual(" ".join(group["displayItems"]).count(fallback), 1)
+
+    def test_distinct_unicode_defaults_fit_the_desktop_wire_format(self):
+        prefix = "~/" + ("\U00010400" * 43 + "/") * 3
+        fallbacks = [f"{prefix}{i}/" for i in range(8)]
+        for fallback in fallbacks:
+            (self.home / fallback[2:]).mkdir(parents=True)
+        body = "\n".join(f"`$PI_MODE_{i}` defaults to `{path}`." for i, path in enumerate(fallbacks))
+        paths = [str(path) for path in self._registration_batch(body)]
+        bridge = Bridge(self.ctx)
+        self.addCleanup(bridge.close)
+        request = {"id": 1, "action": "preview", "operation": "register", "paths": paths}
+        output = io.StringIO()
+        serve(bridge, io.BytesIO(json.dumps(request).encode()), output)
+        wire = output.getvalue().encode("utf-8")
+        self.assertLess(len(wire), 32 * 1024 * 1024)
+        sources = json.loads(wire)["result"]["preview"]["catalogSources"]
+        self.assertEqual(len(sources), 1000)
+        for path in fallbacks:
+            self.assertIn(path, "\n".join(sources[-1]["notes"]))
+
+    def test_markdown_quotes_do_not_change_shell_requirements(self):
+        for prefix in ("It's optional. Run ", "The users' steps include ", "Use "):
+            self.assertIn("Using default · ${PI_MODE} → Shell fallback",
+                          self.notes(prefix + "`echo ${PI_MODE:-quiet}`."))
+            self.assertIn("Missing · ${PI_MODE}", self.notes(prefix + "`echo ${PI_MODE:?required}`."))
+        for fence in ("```", "~~~", ""):
+            self.assertIn("Unknown · ${PI_MODE}", self.notes(
+                fence + "\necho 'prefix\n${PI_MODE:?required}'\n" + fence))
+
+    def test_literal_and_conditional_shell_references_are_not_requirements(self):
+        required = "${PI_FALLBACK:?required}"
+        with patch.dict(os.environ, {"PI_MODE": "already set"}):
+            for text in ("echo '${PI_FALLBACK:?required}'", "echo \\" + required,
+                         "echo ${PI_MODE:-" + required + "}",
+                         "echo ${PI_MODE:-" + "a" * 200 + required + "}"):
+                with self.subTest(text=text):
+                    self.assertIn("Unknown · ${PI_FALLBACK}", self.notes(text))
+            self.assertIn("Missing · ${PI_FALLBACK}", self.notes('echo "' + required + '"'))
+
+    def test_reference_limit_does_not_hide_conflicting_variable_evidence(self):
+        for n in (15, 16, 100):
+            paths = " ".join(f"~/item-{i}" for i in range(n))
+            for first, last in (("${PI_MODE:?required}", "${PI_MODE:-quiet}"),
+                                ("${PI_MODE:-quiet}", "${PI_MODE:?required}")):
+                notes = self.notes(f"{first} {paths} {last}")
+                self.assertIn("Unknown · ${PI_MODE}", notes)
+                self.assertEqual(len(notes), 16 + (n > 15))
+                if n > 15:
+                    self.assertIn("more references", notes[-1])
 
     def test_reference_checks_are_bounded_and_only_on_request(self):
         body = " ".join("~/reference-" + str(i) for i in range(100))

@@ -236,6 +236,32 @@ class SetupTests(unittest.TestCase):
         self.choose_catalog_filter("catalogReference", values.index("ref:$PI_CODING_AGENT_DIR"))
         self.assertEqual(self.item("catalogList").property("count"), 2)
 
+    def test_catalog_filter_finds_both_variable_spellings_in_either_order(self):
+        ctx = Context(self.home, self.home / ".config", self.home / ".local/share")
+        storage.apply(catalog.initialize(ctx))
+        paths = []
+        bare, braced = "$PI_MODE", "${PI_MODE}"
+        for index, body in enumerate((bare + " " + braced, braced + " " + bare, braced, bare)):
+            folder = self.home / f"skill-{index}"
+            folder.mkdir()
+            (folder / "SKILL.md").write_text(f"---\nname: skill-{index}\ndescription: Example\n---\n{body}")
+            paths.append(folder)
+        preview = catalog.register(ctx, paths).preview()
+        backend = Backend(self.inventory(2))
+        content = self.open(backend)
+        content.setProperty("previewOperation", "register")
+        backend.completed.emit({"preview": preview, "token": "fixture"})
+        QTest.qWait(60)
+        options = self.item("catalogReference").property("options").toVariant()
+        values = [item["value"] for item in options]
+        for spelling in (bare, braced):
+            self.choose_catalog_filter("catalogReference", values.index("ref:" + spelling))
+            self.assertEqual(self.item("catalogList").property("count"), 3)
+            self.item("catalogSearch").setProperty("text", spelling)
+            QTest.qWait(40)
+            self.assertEqual(self.item("catalogList").property("count"), 3)
+            self.press("catalogReset")
+
     def test_catalog_filters_combine_reference_and_note_categories_with_search(self):
         backend = Backend(self.inventory(2))
         content = self.open(backend)

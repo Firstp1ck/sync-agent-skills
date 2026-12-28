@@ -34,7 +34,7 @@ class Check:
     rows: dict[str, str]
     attention: bool = False
     manual_use: bool = False
-    reference: str | None = None
+    references: tuple[str, ...] = ()
 
     @property
     def detail(self) -> str:
@@ -132,13 +132,52 @@ def _path_note(label: str, home: Path) -> Check:
         return unchecked
 
 
-def _variable_use(match: re.Match) -> tuple[str, str | None]:
+def _indirect_expansions(text: str) -> set[int]:
+    """Mark shell expressions whose execution depends on quoting or an outer expansion."""
+    indirect = set()
+    depth = 0
+    quote = fence = None
+    tokens = re.compile(r"""^[ \t]*(?P<fence>`{3,}|~{3,})|\\.|\$\{|['"}`]""", re.MULTILINE)
+    for token in tokens.finditer(text):
+        part = token[0]
+        if marker := token["fence"]:
+            if fence and not marker.startswith(fence):
+                continue
+            fence = None if fence else marker
+            quote = None
+            depth = 0
+        elif not fence and part == "`":
+            # Inline code starts with fresh quoting. A newline inside a shell
+            # string, on the other hand, does not close that string.
+            quote = None
+            depth = 0
+        elif part == quote:
+            quote = None
+        elif part in ("'", '"') and not quote:
+            if not fence and part == "'" and token.start() and text[token.start() - 1].isalnum():
+                continue
+            quote = part
+        elif part == r"\$":
+            indirect.add(token.start() + 1)
+        elif part == "${":
+            if quote == "'" or depth:
+                indirect.add(token.start())
+            if quote != "'":
+                depth += 1
+        elif part == "}" and quote != "'" and depth:
+            depth -= 1
+    return indirect
+
+
+def _variable_use(match: re.Match, indirect: set[int]) -> tuple[str, str | None]:
     """Classify explicit instructions only. Never expand or display a shell word."""
     token = match[0]
     name = token.strip("${}")
     before = match.string[max(0, match.start() - _VARIABLE_CONTEXT):match.start()]
     after = match.string[match.end():match.end() + _VARIABLE_CONTEXT]
     expansion = token.startswith("${") and not token.endswith("}")
+    if expansion and match.start() in indirect:
+        return ("Configured", None) if name in os.environ else ("Unknown", None)
     operator = re.match(r"(:?[-?])([^{}\n]*)\}", after) if expansion else None
     if name in os.environ and not (operator and operator[1].startswith(":") and not os.environ[name]):
         return "Configured", None
@@ -169,7 +208,13 @@ def _variable_use(match: re.Match) -> tuple[str, str | None]:
     return "Unknown", None
 
 
-def _variable_note(label: str, uses: set[tuple[str, str | None]], home: Path) -> Check:
+@dataclass
+class _Variable:
+    spellings: list[str]
+    uses: set[tuple[str, str | None]]
+
+
+def _variable_status(uses: set[tuple[str, str | None]], home: Path) -> tuple[str, str | None]:
     # A skill may mention the same variable first in prose and later in a command.
     # Conflicting instructions cannot establish a single requirement.
     if len(uses) > 1:
@@ -177,15 +222,39 @@ def _variable_note(label: str, uses: set[tuple[str, str | None]], home: Path) ->
     status, fallback = next(iter(uses)) if len(uses) == 1 else ("Unknown", None)
     if fallback and fallback.startswith("~/") and (clean(fallback) != fallback or _path_note(fallback, home).label != "Available"):
         status, fallback = "Unknown", None
-    detail = f"{label} → {fallback}" if fallback else label
-    return Check(status, label, {status: detail}, status in ("Unknown", "Missing"), reference=label)
+    return status, fallback
+
+
+def _combine_defaults(notes: list[Check | _Variable], home: Path) -> list[Check]:
+    # A long Unicode path repeated for each variable can exceed the desktop reply limit.
+    # Keep the full path once per group and each original spelling as a filter key.
+    defaults: dict[str, list[_Variable]] = {}
+    result = []
+    for item in notes:
+        if isinstance(item, Check):
+            result.append(item)
+            continue
+        status, fallback = _variable_status(item.uses, home)
+        if fallback:
+            defaults.setdefault(fallback, []).append(item)
+        else:
+            label = item.spellings[0]
+            result.append(Check(status, label, {status: label}, status in ("Unknown", "Missing"),
+                                references=tuple(item.spellings)))
+    for fallback, variables in defaults.items():
+        labels = ", ".join(variable.spellings[0] for variable in variables)
+        refs = tuple(label for variable in variables for label in variable.spellings)
+        result.append(Check("Using default", labels, {"Using default": f"{labels} → {fallback}"}, references=refs))
+    return result
 
 
 def reference_notes(text: str, home: Path | None) -> list[Check]:
     """Check references only for selected sources. Never run commands or show variable values."""
     notes = []
     seen = set()
-    variables: dict[str, tuple[int, set[tuple[str, str | None]]]] = {}
+    variables: dict[str, _Variable] = {}
+    indirect = None
+    truncated = False
     for match in _REFERENCE.finditer(text):
         kind = match.lastgroup
         label = match.group(kind)
@@ -196,17 +265,22 @@ def reference_notes(text: str, home: Path | None) -> list[Check]:
             if not label.endswith(".."):
                 label = label.removesuffix(".")
         elif kind == "env" and home is not None:
-            name = label.strip("${}")
-            if name in variables:
-                variables[name][1].add(_variable_use(match))
-                continue
             if label.startswith("${") and not label.endswith("}"):
                 label += "}"
+            name = label.strip("${}")
+            if name in variables:
+                variable = variables[name]
+                if label not in variable.spellings:
+                    variable.spellings.append(label)
+                variable.uses.add(_variable_use(match, indirect))
+                continue
         if label in seen:
             continue
         if len(seen) == _MAX_REFERENCES:
-            more = f"See SKILL.md for more references beyond the first {_MAX_REFERENCES}."
-            notes.append(Check("Unchecked", "Additional references", {"Unchecked": more}, True))
+            truncated = True
+            # Later uses can contradict a requirement already in the preview.
+            if variables:
+                continue
             break
         seen.add(label)
         if len(label) > _MAX_LABEL or clean(label) != label:
@@ -219,14 +293,21 @@ def reference_notes(text: str, home: Path | None) -> list[Check]:
         elif home is None:
             check = Check("Unchecked", label, {"Unchecked": label}, True)
         elif kind == "env":
-            variables[label.strip("${}")] = (len(notes), {_variable_use(match)})
-            check = Check("Unchecked", label, {"Unchecked": label})
+            if indirect is None:
+                indirect = _indirect_expansions(text)
+            variable = _Variable([label], {_variable_use(match, indirect)})
+            variables[name] = variable
+            notes.append(variable)
+            continue
         elif kind in ("pi", "command"):
             status = "Available" if shutil.which(label) else "Missing"
             check = Check(status, label, {status + " on PATH": label}, status == "Missing")
         else:
             check = _path_note(label, home)
-        notes.append(replace(check, reference=label))
-    for index, uses in variables.values():
-        notes[index] = _variable_note(notes[index].value, uses, home)
+        notes.append(replace(check, references=(label,)))
+    if variables:
+        notes = _combine_defaults(notes, home)
+    if truncated:
+        more = f"See SKILL.md for more references beyond the first {_MAX_REFERENCES}."
+        notes.append(Check("Unchecked", "Additional references", {"Unchecked": more}, True))
     return notes
