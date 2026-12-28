@@ -180,6 +180,35 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(self.text("detailNotes"), "Original note\n\n" + note)
             self.escape()
 
+    def test_escape_returns_to_list_while_checking_details(self):
+        inventory = self.inventory(2, auto_open=False)
+        inventory["skills"][0].update(referencesPending=True)
+        backend = Backend(inventory)
+        content = self.open(backend)
+        for key in ("escape", "tab-escape", "back"):
+            content.showDetails(content.property("inventoryData")["skills"][0])
+            self.assertEqual(backend.requests[-1]["action"], "references")
+            backend.is_busy = True
+            backend.busyChanged.emit()
+            QTest.qWait(40)
+            if key == "tab-escape":
+                QTest.keyClick(self.window, Qt.Key.Key_Tab)
+            if key == "back":
+                QTest.keyClick(self.window, Qt.Key.Key_Space)
+            else:
+                self.escape()
+            self.assertEqual(content.property("dialog"), "")
+            self.assertFalse(content.property("closing"))
+            backend.is_busy = False
+            backend.busyChanged.emit()
+            if key == "back":
+                backend.failed.emit("Read failed")
+            else:
+                backend.completed.emit({"referenceNotes": ["Late result"]})
+            QTest.qWait(40)
+            self.assertTrue(self.window.isVisible())
+            self.assertEqual(self.focused(), "skillSearch")
+
     def test_single_catalog_source_shows_checks_without_filters_and_expands_in_place(self):
         backend = Backend(self.inventory(2))
         content = self.open(backend)

@@ -56,6 +56,7 @@ Item {
     readonly property var runtimeRecovery: preview && previewOperation === "runtime-recovery" ? (preview.runtimeRecovery || ({})) : ({})
     readonly property bool runtimeConflictsComplete: (runtimeRecovery.requiredDispositions || []).every(function(path) { return root.runtimeDispositions[path] === "preserve-external" })
     property var detailRow: null
+    property bool focusAfterDetails: false
     property var validationResult: null
     property string token: ""
     property string message: "Scans do not write files. Review and approve changes before applying them."
@@ -355,6 +356,7 @@ Item {
         closeRequested()
     }
     function dismiss() {
+        if (dialog === "details") { cancelDialog(); return }
         if (busy) { close(); return }
         if (preview || dialog) cancelDialog()
         else close()
@@ -468,6 +470,7 @@ Item {
         if (busy || preview) return
         detailRow = row
         dialog = "details"
+        detailBack.forceActiveFocus()
         if (row.referencesPending) request({action: "references", path: row.path || row.source})
     }
     function beginShare(importing, operation) {
@@ -542,7 +545,8 @@ Item {
         request({ action: "apply", token: approval })
     }
     function cancelDialog() {
-        if (busy) return
+        if (busy && dialog !== "details") return
+        if (busy) focusAfterDetails = true
         if (dialog === "native") previewReturnFocus = nativeReturnFocus
         if (dialog === "runtime-profile" || dialog === "runtime-recovery") previewReturnFocus = runtimeReturnFocus
         let hadPreview = !!preview || token !== ""
@@ -680,6 +684,10 @@ Item {
             if (root.closing && !root.busy) { root.closing = false; root.opened = false; root.closeRequested() }
         }
         function onBusyChanged() {
+            if (root.focusAfterDetails && !root.busy) {
+                root.focusAfterDetails = false
+                if (!root.closing) root.restoreDialogFocus()
+            }
             if (root.closing && !root.busy) Qt.callLater(function() { if (root.closing && !root.busy) root.close() })
         }
     }
@@ -912,7 +920,7 @@ Item {
                     spacing: root.theme.space(14)
                     RowLayout {
                         Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.detailRow.name : "Skill details"; color: root.theme.accent; font.pixelSize: root.theme.heading; font.bold: true }
-                        ActionButton { theme: root.theme; text: "Back"; onClicked: root.cancelDialog() }
+                        ActionButton { id: detailBack; theme: root.theme; text: "Back"; onClicked: root.cancelDialog() }
                     }
                     Controls.ScrollView {
                         Layout.fillWidth: true
