@@ -39,8 +39,8 @@ def no_links(path: Path) -> None:
             raise SkillError(f"Refusing symlink destination or ancestor: {parent}")
 
 
-def read_bytes(path: Path, limit: int = MAX_BYTES) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read_bytes(path: Path, limit: int = MAX_BYTES, *, dir_fd: int | None = None) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:

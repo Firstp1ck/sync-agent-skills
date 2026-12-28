@@ -94,9 +94,12 @@ Item {
     readonly property int setupDone: setupSteps.filter(function(step) { return step.done }).length
     readonly property var rows: tab === 1 ? (inventoryData.library || []) : (inventoryData.skills || [])
     readonly property var filtered: rows.filter(function(row) {
-        let labels = (row.tools || row.owned_targets || []).join(" ")
+        if (!query) return true
+        const ids = row.tools || row.owned_targets || []
+        const labels = ids.concat(ids.map(root.harnessName)).join(" ")
         let origins = (row.locations || []).map(function(location) { return location.source }).join(" ")
-        return [row.name, row.description || "", labels, origins, row.path || row.source || ""].join(" ").toLowerCase().indexOf(query.toLowerCase()) >= 0
+        const topics = (row.warningTopics || []).concat(row.checkTopics || []).map(item => item.label + " " + (item.summary || item.value || ""))
+        return [row.name, row.description || "", labels, origins, row.path || row.source || ""].concat(topics, row.warnings || []).join(" ").toLowerCase().indexOf(query.toLowerCase()) >= 0
     })
     readonly property var selectedRows: rows.filter(function(row) { return root.selected[root.key(row)] === true })
     readonly property bool hasLegacySelection: selectedRows.some(function(row) { return row.mode === "copy" })
@@ -138,6 +141,11 @@ Item {
         let entry = environments.find(function(item) { return item.spec.instance_id === id })
         return entry ? entry.spec.client + " · " + entry.spec.instance_id : id
     }
+    function harnessName(id) {
+        const client = (root.setupGuide.clients || []).find(item => item.id === id)
+        if (client && client.label) return client.label + (id === client.client ? "" : " · " + id)
+        return ({ pi: "Pi", opencode: "OpenCode", claude: "Claude Code", cursor: "Cursor", codex: "Codex CLI" })[id] || root.environmentName(id)
+    }
     function capability(entry, operation) {
         return (entry.capabilities || []).find(function(item) { return item.operation === operation }) || ({ status: "unknown", reason: "No capability observation available" })
     }
@@ -151,9 +159,10 @@ Item {
         }).join("\n")
     }
     function provenanceText(row) {
-        return (row.provenance || row.locations || []).map(function(origin) {
+        const paths = (row.provenance || row.locations || []).map(function(origin) {
             return typeof origin === "string" ? origin : origin.path || origin.source || "Unspecified origin"
-        }).join("\n") || "No additional provenance recorded."
+        }).filter(path => path !== (row.path || row.source))
+        return Array.from(new Set(paths)).map(path => root.displayPath(path)).join("\n")
     }
     function assignmentIssueText(row) {
         let issues = row.assignment_issues || ({})
@@ -471,7 +480,8 @@ Item {
         detailRow = row
         dialog = "details"
         detailBack.forceActiveFocus()
-        if (row.referencesPending) request({action: "references", path: row.path || row.source})
+        if (row.referencesPending) request({action: "references", path: row.path || row.source,
+                                           manualPolicy: !!row.manualPolicyPending})
     }
     function beginShare(importing, operation) {
         if (busy || (!importing && selectedRows.length === 0)) return
@@ -656,13 +666,17 @@ Item {
             } else if (result.cancelled) {
                 root.restoreDialogFocus()
             } else if (result.referenceNotes) {
-                if (root.dialog === "details")
+                if (root.dialog === "details") {
+                    const warnings = root.detailRow.warnings || []
+                    const topics = (result.referenceTopics || []).map(item => Object.assign({}, item, {index: item.index + warnings.length}))
                     root.detailRow = Object.assign({}, root.detailRow, {referencesPending: false,
-                        warnings: (root.detailRow.warnings || []).concat(result.referenceNotes)})
+                        warnings: warnings.concat(result.referenceNotes),
+                        checkTopics: (root.detailRow.checkTopics || []).concat(topics)})
+                }
             } else if (result.validation) {
                 root.validationResult = result.validation
                 root.messageError = result.validation.errors.length > 0
-                root.message = root.messageError ? "Local checks found problems; see the details above." : "Local checks passed. Runtime compatibility has not been tested."
+                root.message = root.messageError ? "Review the validation errors above." : "Checked local files without running the skill."
             }
         }
         function onFailed(error) {
@@ -732,7 +746,7 @@ Item {
                     Layout.fillWidth: true
                     visible: root.tab < 2
                     enabled: !root.busy
-                    placeholderText: "Search by name, description, tool or path…"
+                    placeholderText: "Search skills, clients, paths or notes…"
                     onTextEdited: { root.query = text; root.selected = ({}) }
                 }
                 RowLayout {
@@ -803,8 +817,8 @@ Item {
                                 Field { theme: root.theme; id: validatePath; Accessible.name: "Skill folder or Markdown file path"; Layout.fillWidth: true; placeholderText: "Local skill folder or SKILL.md path"; enabled: !root.busy; onTextEdited: root.validationResult = null }
                                 ActionButton { theme: root.theme; text: "Validate"; primary: true; enabled: !root.busy && validatePath.text.trim() !== ""; onClicked: root.request({ action: "validate", path: validatePath.text.trim() }) }
                                 Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? root.validationResult.name : ""; font.bold: true }
-                                Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? (root.validationResult.errors.length ? root.validationResult.errors.join("\n\n") : "Local checks passed. Runtime compatibility has not been tested.") : ""; color: root.validationResult && root.validationResult.errors.length ? root.theme.urgent : root.theme.accent }
-                                Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? root.validationResult.warnings.join("\n\n") : ""; color: root.secondaryText }
+                                Label { theme: root.theme; Layout.fillWidth: true; visible: !!root.validationResult; text: root.validationResult ? (root.validationResult.errors.length ? root.validationResult.errors.join("\n\n") : "Valid skill format") : ""; color: root.validationResult && root.validationResult.errors.length ? root.theme.urgent : root.theme.accent }
+                                SkillNotes { theme: root.theme; Layout.fillWidth: true; source: root.validationResult }
                             }
                         }
                     }
@@ -933,19 +947,37 @@ Item {
                             Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? (root.detailRow.description || root.detailRow.integrity || "") : "" }
                             Label { theme: root.theme; text: "Source"; font.bold: true }
                             Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? root.displayPath(root.detailRow.path || root.detailRow.source) : ""; color: root.theme.accent }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? (root.detailRow.tools ? "Found for: " + (root.detailRow.tools.join(", ") || "no tool locations") : (root.detailRow.mode === "copy" ? "Legacy copies for: " : "Recorded target bindings for: ") + ((root.detailRow.owned_targets || []).join(", ") || "none")) : ""; color: root.secondaryText }
+                            Label {
+                                theme: root.theme
+                                Layout.fillWidth: true
+                                text: {
+                                    const row = root.detailRow
+                                    if (!row) return ""
+                                    if (row.tools) return row.tools.length ? "Found for: " + row.tools.map(root.harnessName).join(", ") : "No client detected for this location."
+                                    return (row.mode === "copy" ? "Legacy copies for: " : "Recorded target bindings for: ")
+                                        + ((row.owned_targets || []).map(root.harnessName).join(", ") || "none")
+                                }
+                                color: root.secondaryText
+                            }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.errors ? root.detailRow.errors.join("\n\n") : ""; color: root.theme.urgent }
-                            Label { theme: root.theme; objectName: "detailNotes"; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow && root.detailRow.warnings ? root.detailRow.warnings.join("\n\n") : ""; color: root.secondaryText }
+                            SkillNotes { theme: root.theme; Layout.fillWidth: true; source: root.detailRow }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.busy && !!root.detailRow && !!root.detailRow.referencesPending; text: "Checking references…"; color: root.secondaryText }
                             Label { theme: root.theme; objectName: "detailIssues"; Layout.fillWidth: true; visible: text !== ""; text: root.detailRow ? root.assignmentIssueText(root.detailRow) : ""; color: root.theme.urgent }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1 && root.inventoryData.schemaVersion === 2; text: root.detailRow ? "Source ID: " + (root.detailRow.source_id || root.detailRow.id || "unknown") : ""; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? "Environment bindings:\n" + root.bindingText(root.detailRow) : ""; color: root.secondaryText }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: root.detailRow ? "Provenance:\n" + root.provenanceText(root.detailRow) : ""; color: root.secondaryText }
+                            Label {
+                                theme: root.theme; Layout.fillWidth: true
+                                readonly property string paths: root.detailRow ? root.provenanceText(root.detailRow) : ""
+                                visible: paths !== ""
+                                text: "Other locations\n" + paths
+                                color: root.secondaryText
+                                wrapMode: Text.Wrap
+                            }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? "Observed exposure: " + (root.detailRow.exposure || "not verified") + " · Source kind: " + (root.detailRow.source_kind || root.detailRow.mode || "unknown") : ""; color: root.secondaryText }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: "Exposure: environments sharing a physical skill root can discover the same link. Removing one binding retains the link while another binding needs it. Runtime: not verified."; color: root.secondaryText }
+                            Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: "Clients sharing a folder can see the same link. It stays until the last client is unlinked."; color: root.secondaryText }
                             Label { theme: root.theme; Layout.fillWidth: true; visible: root.tab === 1; text: root.detailRow ? root.nativeSummary(root.detailRow) : ""; color: root.secondaryText }
                             ActionButton { id: detailNative; theme: root.theme; objectName: "detailNativeActivation"; text: "Native activation for this skill…"; visible: root.tab === 1; enabled: !root.busy && root.canWrite && root.nativeReady && !!root.detailRow && root.detailRow.mode !== "copy"; onClicked: root.beginNative([root.detailRow], detailNative) }
-                            Label { theme: root.theme; Layout.fillWidth: true; text: "Discovery is not proof of runtime enablement. Review tool-specific instructions before reuse."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
+                            Label { theme: root.theme; Layout.fillWidth: true; text: "Check the active client session to confirm which skills and tools are enabled."; color: root.secondaryText; font.pixelSize: root.theme.font.bodySmall }
                         }
                     }
                 }

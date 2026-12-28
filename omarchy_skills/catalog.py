@@ -12,7 +12,8 @@ from pathlib import Path
 from . import environments as envs, manager
 from .common import Context, SkillError, digest, file_node, json_node, node_bytes, read_bytes, snapshot, symlink_node
 from .paths import SkillRoot, resolve_skill_root
-from .skills import COMPATIBILITY_NOTICE, check_existing_name, discover, inspect_source
+from .compatibility import PiToolIndex
+from .skills import COMPATIBILITY_NOTICE, check_existing_name, check_topics, discover, inspect_source
 from .storage import Plan, entry_identity
 
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -266,6 +267,7 @@ class CatalogPlan(Plan):
         self.registry = envs.detect(ctx, instances=instances, environ=self.environ) if registry else None
         self._preflight_checks = 0
         self.catalog_sources = []
+        self.pi_tools = PiToolIndex(ctx)
 
     def verify_roots(self):
         super().verify_roots()
@@ -348,7 +350,7 @@ def _selection(data, source_ids):
 def _inspect(plan, record):
     if record["kind"] == "legacy-copy":
         raise SkillError("Legacy copies require explicit cleanup; no automatic conversion")
-    source = inspect_source(Path(record["path"]), review_home=plan.ctx.home)
+    source = inspect_source(Path(record["path"]), review_home=plan.ctx.home, pi_tools=plan.pi_tools)
     canonical = str(source.directory if source.kind == "directory" else source.file.resolve(strict=True))
     if source.name != record["name"] or source.kind != record["kind"] or canonical != record["canonical"]:
         raise SkillError("Source identity changed; retire it explicitly and select the new original")
@@ -362,6 +364,8 @@ def _inspect(plan, record):
 def _catalog_source(source, added):
     notes = [note for note in source.warnings if note != COMPATIBILITY_NOTICE]
     row = {"name": source.name, "path": str(source.file), "added": added, "notes": notes}
+    if source.warning_topics:
+        row["warningTopics"] = source.warning_topics
     if source.checks:
         row["manualUse"] = any(check.manual_use for check in source.checks)
         groups = {}
@@ -377,7 +381,7 @@ def _catalog_source(source, added):
                 if state:
                     group["referenceState"] = state
                 group["items"].extend(check.references or (value,))
-                if state == "Using default":
+                if state in ("Using default", "Pi source match"):
                     group.setdefault("displayItems", []).append(value)
         row["overview"] = sorted(groups.values(), key=lambda group: not group["attention"])
         row["details"] = list(expanded.values())
@@ -894,6 +898,8 @@ def inventory(ctx, extra=None, *, instances=(), environ=None):
                 assignment_issues[environment_id] = str(exc)
         row = {"id": source_id, "source_id": source_id, "name": record["name"], "source": record["path"],
                "referencesPending": bool(source and source.references_pending),
+               "warningTopics": source.warning_topics if source else [],
+               "checkTopics": check_topics(source.checks, warnings) if source else [],
                "description": description, "mode": "copy" if record["kind"] == "legacy-copy" else "link",
                "source_kind": record["kind"], "legacy_copy": record["kind"] == "legacy-copy",
                "integrity": status, "warnings": warnings, "provenance": record["provenance"],

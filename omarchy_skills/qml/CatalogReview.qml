@@ -9,30 +9,71 @@ ColumnLayout {
     required property var preview
     required property var notices
     readonly property var theme: host.theme
-    readonly property var sources: preview ? preview.catalogSources.map(function(source) {
+    function prepare(source) {
         const refs = []
         const states = []
+        const categories = []
+        const overview = (source.overview || []).slice()
+        const details = (source.details || []).slice()
+        const classified = new Set()
+        for (const topic of source.warningTopics || []) {
+            const message = source.notes[topic.index]
+            if (!message) continue
+            classified.add(message)
+            if (!categories.includes(topic.label)) categories.push(topic.label)
+            overview.push({label: topic.label, items: [topic.summary], attention: topic.attention})
+            details.push({label: topic.label, items: [message], attention: topic.attention})
+        }
+        const extra = (source.otherNotes || source.notes).filter(note => !classified.has(note))
+        if (source.manualUse && overview.some(item => item.label === "Codex" && item.attention))
+            categories.push("Codex policy")
         for (const group of source.details || []) {
             if (!group.referenceState) continue
             if (!states.includes(group.referenceState)) states.push(group.referenceState)
-            for (const item of group.items) refs.push(item)
+            for (const item of group.items) if (!refs.includes(item)) refs.push(item)
         }
-        return Object.assign({}, source, {references: refs, referenceStates: states})
-    }) : []
+        const review = overview.some(item => item.attention)
+        const annotated = review || source.manualUse || categories.length > 0 || extra.length > 0
+        const first = (a, b) => Number(!!b.attention) - Number(!!a.attention)
+        return Object.assign({}, source, {references: refs, referenceStates: states,
+            overview: overview.sort(first), details: details.sort(first), categories, extra, review, annotated})
+    }
+    readonly property var sources: preview ? preview.catalogSources.map(source => view.prepare(source)) : []
     readonly property bool single: sources.length === 1
     readonly property int added: sources.filter(function(source) { return source.added }).length
-    readonly property int annotated: sources.filter(function(source) { return source.notes.length > 0 }).length
+    readonly property int annotated: sources.filter(source => source.annotated).length
+    readonly property int attentionCount: sources.filter(source => source.review).length
+    property bool attentionOnly: false
+    property var expandedPaths: ({})
+    function toggleDetails(path) {
+        const next = Object.assign({}, expandedPaths)
+        if (next[path]) delete next[path]
+        else next[path] = true
+        expandedPaths = next
+    }
     property string noteFilter: "all"
     property string referenceFilter: "all"
     readonly property string query: search.text.trim().toLowerCase()
-    readonly property bool filtered: noteFilter !== "all" || referenceFilter !== "all" || query.length > 0
-    readonly property var noteOptions: [
-        {value: "all", label: "All sources · " + sources.length},
-        {value: "notes", label: "With notes · " + annotated},
-        {value: "manual", label: "Manual use · " + sources.filter(source => source.manualUse).length},
-        {value: "other", label: "Other notes · " + sources.filter(source => (source.otherNotes || source.notes).length).length},
-        {value: "none", label: "No notes · " + (sources.length - annotated)}
-    ]
+    readonly property bool filtered: attentionOnly || noteFilter !== "all" || referenceFilter !== "all" || query.length > 0
+    readonly property var noteOptions: {
+        const options = [{value: "all", label: "All sources · " + sources.length}]
+        function add(value, label, count) {
+            if (count) options.push({value, label: label + " · " + count})
+        }
+        add("notes", "With notes", annotated)
+        add("manual", "Manual use", sources.filter(source => source.manualUse).length)
+        const counts = Object.create(null)
+        for (const source of sources)
+            for (const key of source.categories) counts[key] = (counts[key] || 0) + 1
+        for (const key of Object.keys(counts).sort()) add("topic:" + key, key, counts[key])
+        add("other", "Other notes", sources.filter(source => source.extra.length).length)
+        add("none", "No notes", sources.length - annotated)
+        if (added > 0 && added < sources.length) {
+            add("new", "New sources", added)
+            add("existing", "In Library", sources.length - added)
+        }
+        return options
+    }
     readonly property var referenceOptions: {
         const counts = Object.create(null)
         const states = Object.create(null)
@@ -54,22 +95,30 @@ ColumnLayout {
         return options
     }
     readonly property var results: sources.filter(function(source) {
-        if (view.noteFilter === "notes" && !source.notes.length) return false
+        if (view.attentionOnly && !source.review) return false
+        if (view.noteFilter === "new" && !source.added) return false
+        if (view.noteFilter === "existing" && source.added) return false
+        if (view.noteFilter === "notes" && !source.annotated) return false
         if (view.noteFilter === "manual" && !source.manualUse) return false
-        if (view.noteFilter === "other" && !(source.otherNotes || source.notes).length) return false
-        if (view.noteFilter === "none" && source.notes.length) return false
+        if (view.noteFilter === "other" && !source.extra.length) return false
+        if (view.noteFilter.startsWith("topic:") && !source.categories.includes(view.noteFilter.slice(6))) return false
+        if (view.noteFilter === "none" && source.annotated) return false
         if (view.referenceFilter === "any" && !source.references.length) return false
         if (view.referenceFilter.startsWith("ref:") && !source.references.includes(view.referenceFilter.slice(4))) return false
         if (view.referenceFilter.startsWith("state:") && !source.referenceStates.includes(view.referenceFilter.slice(6))) return false
         return !view.query || [source.name, source.path, view.host.displayPath(source.path)]
-            .concat(source.notes, source.references).some(function(value) { return value.toLowerCase().includes(view.query) })
+            .concat(source.notes, source.references, source.categories, source.referenceStates,
+                source.overview.map(group => group.label + " " + group.items.join(" ")))
+            .some(value => value.toLowerCase().includes(view.query))
     })
     function resetFilters() {
+        attentionOnly = false
         noteFilter = "all"
         referenceFilter = "all"
         search.clear()
     }
     onPreviewChanged: {
+        expandedPaths = ({})
         resetFilters()
         notes.close()
         references.close()
@@ -79,12 +128,25 @@ ColumnLayout {
 
     RowLayout {
         Layout.fillWidth: true
+        spacing: view.theme.space(18)
         Label {
             theme: view.theme
             text: "Review catalog update"
             font.pixelSize: view.theme.heading
             font.bold: true
             color: view.theme.accent
+        }
+        ActionButton {
+            theme: view.theme
+            objectName: "catalogAttention"
+            visible: !view.single && view.attentionCount > 0
+            text: "Needs review · " + view.attentionCount
+            primary: view.attentionOnly
+            check: true
+            Accessible.checkable: true
+            Accessible.checked: view.attentionOnly
+            hint: "Show missing requirements, unresolved checks and notes that need a decision"
+            onClicked: view.attentionOnly = !view.attentionOnly
         }
         Label {
             theme: view.theme
@@ -114,7 +176,7 @@ ColumnLayout {
                 visible: !view.single
                 width: parent.width
                 text: view.added + (view.added === 1 ? " new source" : " new sources")
-                    + "   ·   " + (view.sources.length - view.added) + " already in Library"
+                    + (view.sources.length > view.added ? "   ·   " + (view.sources.length - view.added) + " already in Library" : "")
                     + (view.filtered ? "   ·   Showing " + view.results.length + " of " + view.sources.length : "")
                 font.bold: true
             }
@@ -162,11 +224,12 @@ ColumnLayout {
             id: notes
             theme: view.theme
             objectName: "catalogNotes"
-            Layout.preferredWidth: view.theme.space(200)
-            label: "Notes"
+            Layout.preferredWidth: view.theme.space(214)
+            label: "Sources and notes"
+            wrapOptions: true
             options: view.noteOptions
             value: view.noteFilter
-            displayText: currentText
+            displayText: view.noteFilter === "all" ? "Sources & notes" : currentText
             onChanged: function(value) { view.noteFilter = value }
         }
         Dropdown {
@@ -188,7 +251,7 @@ ColumnLayout {
             theme: view.theme
             Layout.fillWidth: true
             Layout.minimumWidth: view.theme.space(110)
-            placeholderText: "Search…"
+            placeholderText: width > 250 ? "Search skills, notes or paths" : "Search…"
         }
         ActionButton {
             theme: view.theme
@@ -206,6 +269,11 @@ ColumnLayout {
         clip: true
         activeFocusOnTab: count > 0
         model: view.results
+        function toggleCurrent() {
+            if (currentItem && currentItem.canExpand) currentItem.toggle()
+        }
+        Keys.onReturnPressed: toggleCurrent()
+        Keys.onEnterPressed: toggleCurrent()
         onModelChanged: positionViewAtBeginning()
         onCurrentIndexChanged: if (activeFocus && currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
         Controls.ScrollBar.vertical: Controls.ScrollBar {}
@@ -221,8 +289,9 @@ ColumnLayout {
             id: row
             required property var modelData
             readonly property var overview: modelData.overview || []
-            property bool expanded: false
-            onModelDataChanged: expanded = false
+            readonly property bool canExpand: overview.length > 0
+            readonly property bool expanded: !!view.expandedPaths[modelData.path]
+            function toggle() { view.toggleDetails(modelData.path) }
             width: list.width - view.theme.space(12)
             spacing: view.theme.space(4)
             topPadding: view.theme.space(8)
@@ -246,10 +315,12 @@ ColumnLayout {
                 ActionButton {
                     theme: view.theme
                     objectName: "catalogDetails"
-                    visible: row.overview.length > 0
+                    visible: row.canExpand
                     text: row.expanded ? "Hide details" : "Details"
                     Accessible.name: text + " · " + row.modelData.name
-                    onClicked: row.expanded = !row.expanded
+                    onClicked: row.toggle()
+                    Keys.onReturnPressed: row.toggle()
+                    Keys.onEnterPressed: row.toggle()
                 }
             }
             Label {
@@ -263,38 +334,15 @@ ColumnLayout {
             }
             Repeater {
                 model: row.expanded ? row.modelData.details : row.overview
-                delegate: RowLayout {
-                    id: group
-                    required property var modelData
+                delegate: ReviewGroup {
+                    theme: view.theme
                     width: row.width
-                    spacing: view.theme.space(12)
-                    Label {
-                        theme: view.theme
-                        Layout.preferredWidth: view.theme.space(row.expanded ? 166 : 120)
-                        Layout.alignment: Qt.AlignTop
-                        topPadding: view.theme.space(6)
-                        text: group.modelData.label
-                        color: {
-                            switch (group.modelData.label) {
-                            case "Configured": return view.theme.success
-                            case "Using default": return view.theme.accent
-                            case "Missing": return view.theme.urgent
-                            default: return group.modelData.attention ? view.theme.warning : view.host.secondaryText
-                            }
-                        }
-                    }
-                    Label {
-                        theme: view.theme
-                        objectName: "catalogCheck-" + group.modelData.label
-                        Layout.fillWidth: true
-                        topPadding: view.theme.space(6)
-                        text: (group.modelData.displayItems || group.modelData.items).join(row.expanded ? "\n" : "  ·  ")
-                        wrapMode: Text.Wrap
-                    }
+                    expanded: row.expanded
+                    namePrefix: "catalogCheck-"
                 }
             }
             Repeater {
-                model: row.modelData.otherNotes || row.modelData.notes
+                model: row.modelData.extra
                 delegate: RowLayout {
                     id: note
                     required property string modelData

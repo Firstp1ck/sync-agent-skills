@@ -7,6 +7,17 @@ from omarchy_skills.common import TOOLS, digest, json_node, snapshot
 
 
 class LinkStatusTests(Sandbox):
+    def test_legacy_discovery_does_not_repeat_the_library_codex_check(self):
+        self.skill(self.source, extra="disable-model-invocation: true\n")
+        self.share(["pi"])
+        result = self.inventory()
+        skill = self.source_row(result)
+        library = result["library"][0]
+        self.assertTrue(skill["manualPolicyPending"])
+        self.assertFalse(any(note.startswith("Codex ·") for note in skill["warnings"]))
+        self.assertEqual(sum(item["label"] == "Codex" for item in library["checkTopics"]), 1)
+        self.assertNotIn("manualPolicyPending", library)
+
     def inventory(self, *sources):
         return manager.inventory(self.ctx, list(sources) or [self.source])
 

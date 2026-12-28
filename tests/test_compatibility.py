@@ -8,10 +8,120 @@ from test_catalog_v2 import CatalogSandbox
 from omarchy_skills import catalog
 from omarchy_skills.common import snapshot
 from omarchy_skills.gui import Bridge, serve
-from omarchy_skills.skills import discover
+from omarchy_skills.skills import discover, inspect_source
 
 
 class CompatibilityTests(CatalogSandbox):
+    def test_details_use_the_original_policy_directory_during_a_rename(self):
+        from omarchy_skills import compatibility
+        agents = self.source / "agents"
+        agents.mkdir()
+        (agents / "openai.yaml").write_text("policy: {allow_implicit_invocation: false}")
+        separate = self.home / "separate"
+        separate.mkdir()
+        (separate / "openai.yaml").write_text("policy: {allow_implicit_invocation: true}")
+        read = compatibility.read_bytes
+
+        def change_folder(*args, **kwargs):
+            agents.rename(self.source / "original")
+            agents.symlink_to(separate)
+            return read(*args, **kwargs)
+
+        with patch.object(compatibility, "read_bytes", side_effect=change_folder):
+            self.assertIn("Manual only in agents", compatibility.codex_note(self.source).detail)
+
+    def test_discovery_details_check_manual_policy_on_demand_without_following_links(self):
+        self.notes(extra="disable-model-invocation: true\n")
+        bridge = Bridge(self.ctx)
+        self.addCleanup(bridge.close)
+        row = bridge.handle({"action": "list", "sources": [str(self.source)]})["skills"][0]
+        self.assertTrue(row["referencesPending"])
+        request = {"action": "references", "path": row["path"], "manualPolicy": row["manualPolicyPending"]}
+        self.assertIn("No manual-only setting", bridge.handle(request)["referenceNotes"][0])
+        agents = self.source / "agents"
+        agents.mkdir()
+        policy = agents / "openai.yaml"
+        policy.write_text("policy:\n  allow_implicit_invocation: false\n")
+        self.assertIn("Manual only in agents", bridge.handle(request)["referenceNotes"][0])
+        agents.rename(self.home / "elsewhere")
+        agents.symlink_to(self.home / "elsewhere")
+        self.assertIn("Unverified", bridge.handle(request)["referenceNotes"][0])
+
+    def test_markdown_about_client_fields_is_not_an_execution_rule(self):
+        notes = self.notes("This skill needs no allowed-tools: declaration.\nExample: `context: fork`")
+        self.assertFalse(any("receiving client" in message for message in notes))
+        linked = inspect_source(self.source, ["pi"])
+        self.assertFalse(any("Claude-specific" in message for message in linked.warnings))
+
+    def test_equal_reference_messages_are_each_covered_once(self):
+        (self.home / "file").touch()
+        self.notes("Use `${CODEX_HOME:-$HOME/file}` or `~/file`.")
+        bridge = Bridge(self.ctx)
+        self.addCleanup(bridge.close)
+        result = bridge.handle({"action": "references", "path": str(self.source)})
+        matched = [topic for topic in result["referenceTopics"] if topic["label"] == "Available here"]
+        self.assertEqual([item["index"] for item in matched], [0, 1])
+
+    def test_note_topics_preserve_messages_and_keep_informational_items_separate(self):
+        self.notes("", "compatibility: Needs Python\nargument-hint: path\ncontext: fork\nallowed-tools: Read\n")
+        entry = self.source / "SKILL.md"
+        entry.write_text(entry.read_text().split("# Instructions")[0])
+        (self.source / "resource").symlink_to(self.home / "unavailable")
+        row, = catalog.register(self.ctx, [self.source]).preview()["catalogSources"]
+        topics = {topic["label"]: topic for topic in row["warningTopics"]}
+        self.assertEqual(set(topics), {"Instructions", "Execution rules", "Client fields", "Compatibility", "Resource links"})
+        self.assertEqual({key for key, item in topics.items() if item["attention"]},
+                         {"Instructions", "Execution rules", "Resource links"})
+        self.assertEqual(topics["Client fields"]["summary"], "argument-hint, context")
+        self.assertEqual(row["notes"][topics["Compatibility"]["index"]], "Declared compatibility: Needs Python")
+        self.assertEqual(len(row["notes"]), len(topics))
+
+    def test_pi_tool_evidence_is_local_lazy_and_refreshed_per_preview(self):
+        root = self.ctx.pi / "extensions"
+        root.mkdir(parents=True)
+        package = self.home / "my-extension"
+        package.mkdir()
+        (root / "wiki").symlink_to(package)
+        file = package / "index.ts"
+        file.write_text('pi.registerTool({name: "archwiki_search", execute: neverRun});\n')
+        (root / "questions.js").write_text('pi.registerTool<T>({\n  name: "questionnaire", execute: neverRun});')
+        external = self.root / "external.js"
+        external.write_text('pi.registerTool({name: "hyprwiki_read"});')
+        (root / "outside.js").symlink_to(external)
+        self.notes("Use archwiki_search, hyprwiki_read and questionnaire.")
+        second = self.skill(self.home / "also", "also")
+        with (second / "SKILL.md").open("a") as stream:
+            stream.write("Use archwiki_search.")
+        from omarchy_skills.compatibility import PiToolIndex
+        scans = []
+        scan = PiToolIndex._scan
+        with patch.object(PiToolIndex, "_scan", lambda obj: scans.append(obj.root) or scan(obj)):
+            discover(self.ctx, [self.source])
+            self.assertEqual(scans, [])
+            rows = catalog.register(self.ctx, [self.source, second]).preview()["catalogSources"]
+            self.assertEqual(scans, [root])
+        groups = {group["referenceState"]: group for group in rows[0]["details"]}
+        self.assertEqual(groups["Unverified"]["items"], ["hyprwiki_read"])
+        self.assertEqual(groups["Pi source match"]["items"], ["archwiki_search", "questionnaire"])
+        self.assertIn("wiki/index.ts", groups["Pi source match"]["displayItems"][0])
+        self.assertNotIn("neverRun", json.dumps(rows))
+        file.write_text('// pi.registerTool({name: "archwiki_search"});')
+        again = catalog.register(self.ctx, [second]).preview()["catalogSources"][0]
+        self.assertEqual(again["details"][0]["referenceState"], "Unverified")
+
+    def test_pi_source_matching_respects_custom_roots_and_skips_outside_home(self):
+        from dataclasses import replace
+        for base in (self.root / "external", self.home / "local"):
+            root = base / "extensions"
+            root.mkdir(parents=True)
+            (root / "test.ts").write_text('pi.registerTool({name: "questionnaire"});')
+            self.notes("Use questionnaire.")
+            ctx = replace(self.ctx, pi_agent=base)
+            bridge = Bridge(ctx)
+            self.addCleanup(bridge.close)
+            result = bridge.handle({"action": "references", "path": str(self.source)})
+            self.assertEqual("test.ts" in str(result), base.is_relative_to(self.home))
+
     def test_catalog_filters_use_exact_references_and_distinguish_manual_from_other_notes(self):
         for folder in ("one", "two"):
             (self.home / folder).mkdir()

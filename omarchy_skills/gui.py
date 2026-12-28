@@ -13,7 +13,8 @@ from pathlib import Path
 
 from . import activation, catalog, environments, maintenance, manager, native_qualification, policy, runtime_policy, runtime_transactions, setup_guide
 from .common import Context, SkillError, TOOLS, clean
-from .skills import check_references, inspect_source, validate
+from .compatibility import PiToolIndex
+from .skills import check_references, check_topics, inspect_source, validate
 from .storage import apply, apply_reconciliation, recover, recovery_plan, recovery_status
 
 MAX_REQUEST = 1024 * 1024
@@ -186,15 +187,20 @@ class Bridge:
             return {"nativeInspection": results, "demo": self.demo}
         if action == "references":
             path = self.path(request.get("path"))
-            return {"referenceNotes": check_references(path, ctx.home)}
+            checks = check_references(path, ctx, manual_policy=request.get("manualPolicy") is True)
+            notes = [check.detail for check in checks]
+            return {"referenceNotes": notes, "referenceTopics": check_topics(checks, notes)}
         if action == "validate":
             path = self.path(request.get("path"))
             info = validate(path)
             if not info["errors"]:
                 try:
-                    source = inspect_source(path, review_home=ctx.home)
+                    source = inspect_source(path, review_home=ctx.home, pi_tools=PiToolIndex(ctx))
                     info["warnings"] = source.warnings
+                    info["warningTopics"] = source.warning_topics
+                    info["checkTopics"] = check_topics(source.checks, source.warnings)
                     info["referencesPending"] = False
+                    info.pop("manualPolicyPending", None)
                 except (SkillError, OSError, ValueError) as exc:
                     info["errors"].append(clean(exc))
             return {"validation": info}

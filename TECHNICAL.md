@@ -102,16 +102,23 @@ Limits per inspected tree: 32 MiB of regular-file data, 10,000 entries, and 32 l
 
 Open **Details** to check references in a skill. The initial scan only identifies which skills contain references. **Validate** and the catalog and linking previews run the same checks. A reference can be optional or part of an example. The app checks up to 16 distinct references per skill and keeps successful checks visible. In the catalog preview, open **Details** for full paths and client settings. For batches, search also covers collapsed details.
 
-In a batch, **Manual use** shows skills that request explicit invocation. **Other notes** shows skills with additional notes, such as a declared compatibility requirement. A skill can match both. **All references** lets you filter by status or by a specific path, command, variable or client tool. The app shortens long labels and adds an identifier so similar entries stay distinct. It checks the original path up to 4,096 characters. **Check limit** means the skill contains more than 16 references.
+For a batch, start with **Needs review**. It shows missing or unresolved references, client settings that need checking, and issues such as empty instructions or linked resources. A note can matter when you use a skill even if it doesn't prevent you from saving its path.
 
-Counts in the menus cover the original batch. The result count reflects both filters and search. **Reset** clears all three. Approval always covers the entire batch.
+Use **Sources & notes** to narrow the list. **Manual use** means the author requests explicit invocation. For those skills, **Details** also checks the Codex policy in `agents/openai.yaml`. **Client fields** lists settings other clients might ignore. **Compatibility** shows what the author says the skill needs. Other categories appear when relevant, including **Execution rules**, **Codex plugin** and **Resource links**. A skill can match several categories. Successful reference checks alone don't count as notes.
+
+**All references** filters by status or by a specific path, command, variable or client tool. The app shortens long labels and adds an identifier so similar entries stay distinct. It checks the original path up to 4,096 characters. **Check limit** means the skill contains more than 16 references.
+
+Menu counts cover the original batch. The result count reflects every active filter and search term. Press Enter on a row to toggle details. **Reset** clears the filters and search. **Update catalog** always applies to the entire batch.
 
 Path filters keep the spelling from the skill. For example, `${XDG_CONFIG_HOME:-$HOME/.config}/hypr` and `~/.config/hypr` stay separate even when they point to the same folder. In **Details**, **Back** or Escape returns to the list while a reference check finishes.
 
 - **Available here** means the app can read the file or read and enter the folder. Checks cover literal home paths and simple defaults such as `${CODEX_HOME:-$HOME/.codex}/skills`. The app checks the configured location when set and keeps its value private.
 - **Base found** means the fixed part of a template is accessible. For `~/jobs/<id>/report.md`, the app checks `~/jobs/`. It doesn't guess an ID or list the directory.
 - **Outside home** marks a path beyond the check's scope. For paths beneath an external link, the check stops at the link. If the skill names the linked folder itself, the app can look up the destination, including drive aliases, and check access when you own both the link and the folder. It rejects redirects back into your home. These checks do not change where the app can write.
-- **Available on PATH** means the app found the command without running it. It recognizes `pi install` and common inline commands such as `git diff`. Client tools like `archwiki_search` need a separate check inside the client.
+- **Available on PATH** means the app found the command without running it. It recognizes `pi install` and common inline commands such as `git diff`.
+- **Pi source match** means the app found text matching a tool registration in a local Pi extension. Open **Details** to see the file. Check the active Pi session before relying on the tool. **Unverified** means the app couldn't confirm a match.
+
+For a recognized tool such as `archwiki_search`, the app checks JavaScript and TypeScript files at the top of the Pi agent's `extensions` folder and `index.js` or `index.ts` one level down. It stays within your home folder and reads up to 256 directory entries, 256 KiB per file and 4 MiB in total. This text check can find inactive code or miss dynamic registrations. It never loads extensions or launches clients.
 
 For Pi, Claude and Codex environment variables, the app checks its own environment. A client may see different settings. Variable values stay private.
 

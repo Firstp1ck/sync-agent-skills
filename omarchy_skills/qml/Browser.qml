@@ -9,7 +9,7 @@ ColumnLayout {
     readonly property var theme: host.theme
     spacing: view.theme.space(10)
     function harnessName(tool) {
-        return ({ pi: "Pi", opencode: "OpenCode", claude: "Claude Code", cursor: "Cursor", codex: "Codex CLI" })[tool] || view.host.environmentName(tool)
+        return view.host.harnessName(tool)
     }
     RowLayout {
         Layout.fillWidth: true
@@ -71,6 +71,7 @@ ColumnLayout {
             Accessible.onToggleAction: if (!invalid) view.host.pick(modelData, !chosen)
             Keys.onSpacePressed: view.host.pick(modelData, !chosen)
             Keys.onReturnPressed: view.host.showDetails(modelData)
+            Keys.onEnterPressed: view.host.showDetails(modelData)
             Rectangle {
                 visible: row.chosen || row.invalid || row.linkWarning
                 width: view.theme.space(view.theme.bar)

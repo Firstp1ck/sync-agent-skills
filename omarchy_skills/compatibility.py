@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from .common import clean, digest, node_bytes
+from .common import Context, SkillError, clean, digest, node_bytes, read_bytes
 
 _MAX_REFERENCES = 16
 _MAX_POLICY_BYTES = 64 * 1024
@@ -72,24 +72,43 @@ def _field(mapping, key):
     return matches[0] if matches else None
 
 
-def codex_note(tree: dict) -> Check:
-    # Inspect only captured bytes. A linked agents folder or policy stays opaque.
+def _policy_bytes(tree: dict | Path) -> bytes | None:
+    # Discovery has no snapshot. Read just the policy on demand, keeping
+    # linked agents folders and policy files opaque as in a captured tree.
+    if isinstance(tree, Path):
+        try:
+            folder = os.open(tree / "agents", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                policy = Path("openai.yaml")
+                if not stat.S_ISREG(os.stat(policy, dir_fd=folder, follow_symlinks=False).st_mode):
+                    raise ValueError
+                return read_bytes(policy, _MAX_POLICY_BYTES, dir_fd=folder)
+            finally:
+                os.close(folder)
+        except FileNotFoundError:
+            return None
+    agents = tree["entries"].get("agents")
+    if agents is None:
+        return None
+    if agents["kind"] != "dir":
+        raise ValueError
+    file = agents["entries"].get("openai.yaml")
+    if file is None:
+        return None
+    if file["kind"] != "file" or len(file["data"]) > 4 * ((_MAX_POLICY_BYTES + 2) // 3):
+        raise ValueError
+    return node_bytes(file)
+
+
+def codex_note(tree: dict | Path) -> Check:
     missing = Check("Codex", "Manual policy missing",
                     {"Codex": "No manual-only setting found. Set policy.allow_implicit_invocation to false in agents/openai.yaml."}, True)
     unknown = Check("Codex", "Policy unverified",
                     {"Codex": "Unverified. Check policy.allow_implicit_invocation in agents/openai.yaml."}, True)
-    agents = tree["entries"].get("agents")
-    if agents is None:
-        return missing
-    if agents["kind"] != "dir":
-        return unknown
-    file = agents["entries"].get("openai.yaml")
-    if file is None:
-        return missing
-    if file["kind"] != "file" or len(file["data"]) > 4 * ((_MAX_POLICY_BYTES + 2) // 3):
-        return unknown
     try:
-        raw = node_bytes(file)
+        raw = _policy_bytes(tree)
+        if raw is None:
+            return missing
         if len(raw) > _MAX_POLICY_BYTES:
             return unknown
         loader = yaml.SafeLoader(raw.decode("utf-8"))
@@ -98,7 +117,7 @@ def codex_note(tree: dict) -> Check:
             flag = _field(policy, "allow_implicit_invocation") if policy is not None else None
         finally:
             loader.dispose()
-    except (ValueError, yaml.YAMLError, RecursionError):
+    except (OSError, SkillError, ValueError, yaml.YAMLError, RecursionError):
         return unknown
     if flag is None:
         return missing
@@ -164,6 +183,58 @@ def _reference_target(path: Path, home: Path, *, allow_external_folder: bool) ->
     if require_folder and not stat.S_ISDIR(current.lstat().st_mode):
         raise NotADirectoryError
     return current
+
+
+_PI_TOOL = re.compile(
+    r"""^[ \t]*pi\.registerTool(?:<[^>\n]{1,256}>)?\s*\(\s*\{\s*name\s*:\s*(["'])(\w{1,240})\1\s*[,}]""",
+    re.MULTILINE,
+)
+
+
+class PiToolIndex:
+    """Look for literal registrations once per review, without loading any extensions."""
+
+    def __init__(self, ctx: Context):
+        self.home = ctx.home
+        self.root = ctx.pi / "extensions"
+        self.names: dict[str, str] | None = None
+
+    def source(self, name: str) -> str | None:
+        if self.names is None:
+            self.names = {}
+            try:
+                self._scan()
+            except (OSError, ValueError):
+                pass  # No local evidence. Never report an absent or disabled tool.
+        return self.names.get(name)
+
+    def _scan(self):
+        if not self.root.is_relative_to(self.home) or ".." in self.root.parts:
+            return
+        root = _reference_target(self.root, self.home, allow_external_folder=False)
+        if root is None:
+            return
+        remaining = 4 * 1024 * 1024
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 256 or remaining <= 0:
+                    break
+                if entry.name.startswith(".") or entry.name == "node_modules" or not re.fullmatch(r"[\w.-]{1,100}", entry.name):
+                    continue
+                path = root / entry.name
+                files = [path] if path.suffix in (".ts", ".js") else [path / "index.ts", path / "index.js"]
+                for file in files:
+                    try:
+                        target = _reference_target(file, self.home, allow_external_folder=False)
+                        if target is None or target.suffix not in (".ts", ".js") or not stat.S_ISREG(target.lstat().st_mode):
+                            continue
+                        raw = read_bytes(target, min(remaining, 256 * 1024))
+                        remaining -= len(raw)
+                        text = raw.decode("utf-8")
+                    except (SkillError, OSError, ValueError):
+                        continue
+                    for match in _PI_TOOL.finditer(text):
+                        self.names.setdefault(match[2], str(file.relative_to(root)))
 
 
 def _path_note(label: str, home: Path, *, explicit: bool = True) -> Check:
@@ -374,7 +445,7 @@ def _references(text: str, indirect: set[int]):
             yield kind, label, label, match
 
 
-def reference_notes(text: str, home: Path) -> list[Check]:
+def reference_notes(text: str, home: Path, pi_tools: PiToolIndex | None = None) -> list[Check]:
     """Check references only for selected sources. Never run commands or show variable values."""
     notes = []
     seen = set()
@@ -411,6 +482,8 @@ def reference_notes(text: str, home: Path) -> list[Check]:
             else:
                 check = Check("Too long", short, {"Reference too long": short}, True)
             reference = short
+        elif kind == "tool" and pi_tools and (entry := pi_tools.source(label)):
+            check = Check("Pi source match", label, {"Check Pi session": f"{label} · Found in {entry}"}, True)
         elif kind == "tool":
             check = Check("Unverified", label, {"Client tool unverified": label}, True)
         elif kind == "env":
